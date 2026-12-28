@@ -52,6 +52,8 @@ import com.ghostcapture.app.ui.screens.HomeScreen
 import com.ghostcapture.app.ui.screens.PermissionSummary
 import com.ghostcapture.app.ui.screens.SettingsScreen
 import com.ghostcapture.app.ui.theme.GhostCaptureTheme
+import com.ghostcapture.app.update.AppUpdater
+import com.ghostcapture.app.update.UpdateInfo
 import kotlinx.coroutines.launch
 
 private enum class MainTab(val label: String, val icon: ImageVector) {
@@ -163,8 +165,22 @@ private fun GhostCaptureRoot(
     var currentTab by remember { mutableStateOf(MainTab.HOME) }
     var showA11yDisclosure by remember { mutableStateOf(false) }
 
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf<Float?>(null) }
+
     val permissions = remember(permissionRefreshTick, runtime.isAccessibilityConnected) {
         readPermissions()
+    }
+
+    // Automatic silent update check on app launch
+    LaunchedEffect(Unit) {
+        AppUpdater.checkForUpdate().onSuccess { info ->
+            updateInfo = info
+            if (info.isNewerThanCurrent) {
+                CaptureRuntimeState.postStatus("Update v${info.versionName} available in Settings!")
+            }
+        }
     }
 
     LaunchedEffect(runtime.lastStatusMessage) {
@@ -187,7 +203,7 @@ private fun GhostCaptureRoot(
                         }
                     )
                 },
-                colors = TopAppBarDefaults.centerAlignedTopAppBarColors()
+                colors = TopAppBarDefaults.topAppBarColors()
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -253,6 +269,48 @@ private fun GhostCaptureRoot(
 
                 MainTab.SETTINGS -> SettingsScreen(
                     settings = settings,
+                    updateInfo = updateInfo,
+                    isCheckingUpdate = isCheckingUpdate,
+                    downloadProgress = downloadProgress,
+                    onCheckForUpdate = {
+                        scope.launch {
+                            isCheckingUpdate = true
+                            AppUpdater.checkForUpdate()
+                                .onSuccess { info ->
+                                    updateInfo = info
+                                    val msg = if (info.isNewerThanCurrent) {
+                                        "Update v${info.versionName} is available!"
+                                    } else {
+                                        "You are on the latest version (v${BuildConfig.VERSION_NAME})."
+                                    }
+                                    CaptureRuntimeState.postStatus(msg)
+                                }
+                                .onFailure { err ->
+                                    CaptureRuntimeState.postStatus("Update check failed: ${err.message ?: "offline"}")
+                                }
+                            isCheckingUpdate = false
+                        }
+                    },
+                    onInstallUpdate = { info ->
+                        scope.launch {
+                            downloadProgress = 0f
+                            AppUpdater.downloadApk(
+                                context = context,
+                                apkUrl = info.apkUrl,
+                                versionName = info.versionName,
+                                onProgress = { p -> downloadProgress = p }
+                            ).onSuccess { apkFile ->
+                                downloadProgress = null
+                                val started = AppUpdater.installApk(context, apkFile)
+                                if (!started) {
+                                    CaptureRuntimeState.postStatus("Allow \"Install unknown apps\" and tap Install again.")
+                                }
+                            }.onFailure { err ->
+                                downloadProgress = null
+                                CaptureRuntimeState.postStatus("Download failed: ${err.message ?: "error"}")
+                            }
+                        }
+                    },
                     onIdleOpacityChange = { v -> scope.launch { settingsRepo.setIdleOpacity(v) } },
                     onTriggerSizeChange = { dp -> scope.launch { settingsRepo.setTriggerSizeDp(dp) } },
                     onSnapEdgeChange = { edge -> scope.launch { settingsRepo.setSnapEdge(edge) } },

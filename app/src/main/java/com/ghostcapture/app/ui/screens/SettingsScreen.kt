@@ -16,9 +16,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
@@ -30,15 +33,22 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.ghostcapture.app.BuildConfig
 import com.ghostcapture.app.data.EdgeSide
 import com.ghostcapture.app.data.GhostSettings
 import com.ghostcapture.app.data.RecordingResolution
 import com.ghostcapture.app.ui.theme.GhostIndigo
+import com.ghostcapture.app.update.UpdateInfo
 import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
     settings: GhostSettings,
+    updateInfo: UpdateInfo?,
+    isCheckingUpdate: Boolean,
+    downloadProgress: Float?,
+    onCheckForUpdate: () -> Unit,
+    onInstallUpdate: (UpdateInfo) -> Unit,
     onIdleOpacityChange: (Float) -> Unit,
     onTriggerSizeChange: (Int) -> Unit,
     onSnapEdgeChange: (EdgeSide) -> Unit,
@@ -205,9 +215,57 @@ fun SettingsScreen(
         }
 
         item {
+            SettingsCard(title = "Auto-Update (GitHub Releases)") {
+                Text(
+                    text = "Installed version: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (updateInfo != null && updateInfo.isNewerThanCurrent) {
+                    Text(
+                        text = "New version v${updateInfo.versionName} available!",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    if (updateInfo.releaseNotes.isNotBlank()) {
+                        Text(
+                            text = updateInfo.releaseNotes,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (downloadProgress != null) {
+                        LinearProgressIndicator(
+                            progress = { downloadProgress },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "Downloading… ${(downloadProgress * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    } else {
+                        Button(
+                            onClick = { onInstallUpdate(updateInfo) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Download & Install v${updateInfo.versionName}")
+                        }
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onCheckForUpdate,
+                        enabled = !isCheckingUpdate,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isCheckingUpdate) "Checking GitHub…" else "Check for Updates")
+                    }
+                }
+            }
+        }
+
+        item {
             SettingsCard(title = "Privacy & Play Compliance") {
                 Text(
-                    text = "• 100% On-Device: Zero analytics, zero cloud upload, zero storage permissions (Scoped Storage via MediaStore).\n" +
+                    text = "• 100% On-Device Captures: Zero analytics, zero cloud upload, zero storage permissions (Scoped Storage via MediaStore).\n" +
                         "• Screenshots save to Pictures/Screenshots (PNG).\n" +
                         "• Recordings save to Movies/Recordings (H.264 + AAC MP4).\n" +
                         "• Built for Android 16 (API 36) with 16 KB page-size alignment.",
