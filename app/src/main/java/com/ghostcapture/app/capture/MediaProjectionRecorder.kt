@@ -1,5 +1,6 @@
-package com.ghostcapture.app.capture
+﻿package com.ghostcapture.app.capture
 
+import com.ghostcapture.app.util.runSafely
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
@@ -21,14 +22,13 @@ import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
-import android.util.DisplayMetrics
 import android.view.Surface
-import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import com.ghostcapture.app.data.GhostSettings
 import com.ghostcapture.app.data.MediaRepository
 import com.ghostcapture.app.data.PendingRecordingTarget
 import com.ghostcapture.app.util.CaptureMath
+import com.ghostcapture.app.util.DisplayCompat
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -37,9 +37,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Native H.264 + AAC MediaCodec + AudioPlaybackCapture + MediaMuxer recording engine.
  *
- * Key Android 14–16 safeguards:
+ * Key Android 14â€“16 safeguards:
  * 1. Registers [MediaProjection.Callback] BEFORE calling createVirtualDisplay() (mandatory on API 34+).
- * 2. Implements onStop() to safely finalize MP4 on screen lock or Android 15 QPR1+ status chip stop.
+ * 2. Implements onStop(), onCapturedContentResize(), and onCapturedContentVisibilityChanged()
+ *    to safely handle screen lock, Android 15 QPR1+ status chip stop, and orientation/visibility changes.
  * 3. Uses Scoped Storage [MediaStore] file descriptor for crash-safe MP4 writing.
  */
 class MediaProjectionRecorder(
@@ -73,6 +74,7 @@ class MediaProjectionRecorder(
     private var lastVideoPtsUs = -1L
     private var lastAudioPtsUs = -1L
     private var startTimeNs = 0L
+    private var currentDensityDpi = 0
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -81,6 +83,26 @@ class MediaProjectionRecorder(
                 val (saved, msg) = stopAndFinalize()
                 onStoppedExternally(saved, msg)
             }
+        }
+
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            if (!isRunning.get() || isStopping.get()) return
+            if (width <= 0 || height <= 0) return
+            val (scaledW, scaledH) = CaptureMath.computeRecordingSize(
+                width,
+                height,
+                settings.recordingResolution
+            )
+            val density = currentDensityDpi.takeIf { it > 0 }
+                ?: DisplayCompat.getDisplaySpec(context).densityDpi
+            runSafely {
+                virtualDisplay?.resize(scaledW, scaledH, density)
+            }
+        }
+
+        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            // Keep muxer alive while captured app temporarily changes visibility;
+            // encoder pauses frames naturally and resumes cleanly when visible again.
         }
     }
 
@@ -91,6 +113,7 @@ class MediaProjectionRecorder(
 
         return try {
             val (rawW, rawH, densityDpi) = readDisplaySpec(context)
+            currentDensityDpi = densityDpi
             val (width, height) = CaptureMath.computeRecordingSize(
                 rawW,
                 rawH,
@@ -225,8 +248,8 @@ class MediaProjectionRecorder(
             audioEncoder = aCodec
             true
         } catch (_: Exception) {
-            runCatching { audioRecord?.release() }
-            runCatching { audioEncoder?.release() }
+            runSafely { audioRecord?.release() }
+            runSafely { audioEncoder?.release() }
             audioRecord = null
             audioEncoder = null
             false
@@ -274,7 +297,7 @@ class MediaProjectionRecorder(
                                     val pts = ensureMonotonicPts(bufferInfo.presentationTimeUs, lastVideoPtsUs)
                                     lastVideoPtsUs = pts
                                     bufferInfo.presentationTimeUs = pts
-                                    runCatching {
+                                    runSafely {
                                         mediaMuxer?.writeSampleData(videoTrackIndex, encodedData, bufferInfo)
                                         wroteAnyVideoFrame = true
                                     }
@@ -282,7 +305,7 @@ class MediaProjectionRecorder(
                             }
                         }
                     }
-                    runCatching { codec.releaseOutputBuffer(outIndex, false) }
+                    runSafely { codec.releaseOutputBuffer(outIndex, false) }
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         break
                     }
@@ -318,14 +341,14 @@ class MediaProjectionRecorder(
                 val toWrite = minOf(bytesRead, inputBuf.remaining())
                 inputBuf.put(readBuf, 0, toWrite)
                 val ptsUs = (System.nanoTime() - startTimeNs) / 1000L
-                runCatching {
+                runSafely {
                     codec.queueInputBuffer(inIndex, 0, toWrite, ptsUs, 0)
                 }
             }
         }
 
         // Signal End-Of-Stream to AAC encoder
-        runCatching {
+        runSafely {
             val eosIndex = codec.dequeueInputBuffer(15_000L)
             if (eosIndex >= 0) {
                 val ptsUs = (System.nanoTime() - startTimeNs) / 1000L
@@ -372,14 +395,14 @@ class MediaProjectionRecorder(
                                     val pts = ensureMonotonicPts(bufferInfo.presentationTimeUs, lastAudioPtsUs)
                                     lastAudioPtsUs = pts
                                     bufferInfo.presentationTimeUs = pts
-                                    runCatching {
+                                    runSafely {
                                         mediaMuxer?.writeSampleData(audioTrackIndex, encodedData, bufferInfo)
                                     }
                                 }
                             }
                         }
                     }
-                    runCatching { codec.releaseOutputBuffer(outIndex, false) }
+                    runSafely { codec.releaseOutputBuffer(outIndex, false) }
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         break
                     }
@@ -396,7 +419,7 @@ class MediaProjectionRecorder(
         val videoReady = videoTrackIndex != -1
         val audioReady = !audioEnabled || forceVideoOnly || audioTrackIndex != -1
         if (videoReady && audioReady) {
-            runCatching {
+            runSafely {
                 mediaMuxer?.start()
                 muxerStarted = true
             }
@@ -414,31 +437,31 @@ class MediaProjectionRecorder(
         }
         isRunning.set(false)
 
-        runCatching { videoEncoder?.signalEndOfInputStream() }
-        runCatching { audioRecord?.stop() }
+        runSafely { videoEncoder?.signalEndOfInputStream() }
+        runSafely { audioRecord?.stop() }
 
-        runCatching { videoThread?.join(1500) }
-        runCatching { audioReadThread?.join(1000) }
-        runCatching { audioDrainThread?.join(1000) }
+        runSafely { videoThread?.join(1500) }
+        runSafely { audioReadThread?.join(1000) }
+        runSafely { audioDrainThread?.join(1000) }
 
-        runCatching { virtualDisplay?.release() }
+        runSafely { virtualDisplay?.release() }
         virtualDisplay = null
 
-        runCatching { videoSurface?.release() }
+        runSafely { videoSurface?.release() }
         videoSurface = null
 
-        runCatching {
+        runSafely {
             videoEncoder?.stop()
             videoEncoder?.release()
         }
         videoEncoder = null
 
-        runCatching {
+        runSafely {
             audioRecord?.release()
         }
         audioRecord = null
 
-        runCatching {
+        runSafely {
             audioEncoder?.stop()
             audioEncoder?.release()
         }
@@ -452,16 +475,16 @@ class MediaProjectionRecorder(
                     true
                 }.getOrDefault(false)
             }
-            runCatching { mediaMuxer?.release() }
+            runSafely { mediaMuxer?.release() }
             mediaMuxer = null
         }
 
-        runCatching { mediaProjection.unregisterCallback(projectionCallback) }
-        runCatching { mediaProjection.stop() }
+        runSafely { mediaProjection.unregisterCallback(projectionCallback) }
+        runSafely { mediaProjection.stop() }
 
         val target = pendingTarget
         pendingTarget = null
-        runCatching { target?.pfd?.close() }
+        runSafely { target?.pfd?.close() }
 
         return if (target != null && savedOk) {
             MediaRepository.finalizeRecording(context, target.uri)
@@ -476,11 +499,8 @@ class MediaProjectionRecorder(
 
     companion object {
         fun readDisplaySpec(context: Context): Triple<Int, Int, Int> {
-            val wm = context.getSystemService(WindowManager::class.java)
-            val bounds = wm.maximumWindowMetrics.bounds
-            val metrics = context.resources.displayMetrics
-            val density = metrics.densityDpi.coerceAtLeast(DisplayMetrics.DENSITY_DEFAULT)
-            return Triple(bounds.width(), bounds.height(), density)
+            val spec = DisplayCompat.getDisplaySpec(context)
+            return Triple(spec.width, spec.height, spec.densityDpi)
         }
 
         /**
@@ -501,10 +521,10 @@ class MediaProjectionRecorder(
             var vDisplay: VirtualDisplay? = null
 
             val cleanup = {
-                runCatching { vDisplay?.release() }
-                runCatching { imageReader.close() }
-                runCatching { mediaProjection.stop() }
-                runCatching { handlerThread.quitSafely() }
+                runSafely { vDisplay?.release() }
+                runSafely { imageReader.close() }
+                runSafely { mediaProjection.stop() }
+                runSafely { handlerThread.quitSafely() }
                 doneLatch.countDown()
             }
 
@@ -555,7 +575,7 @@ class MediaProjectionRecorder(
                     croppedBitmap?.recycle()
                     rawBitmap?.recycle()
                     image.close()
-                    runCatching { mediaProjection.unregisterCallback(callback) }
+                    runSafely { mediaProjection.unregisterCallback(callback) }
                     cleanup()
                 }
             }, handler)

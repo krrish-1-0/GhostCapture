@@ -10,6 +10,7 @@ data class CaptureStatusSnapshot(
     val isRecording: Boolean = false,
     val recordingDurationSec: Long = 0L,
     val isAccessibilityConnected: Boolean = false,
+    val isConsentDialogActive: Boolean = false,
     val lastStatusMessage: String? = null,
     val mediaChangeCounter: Long = 0L
 )
@@ -37,6 +38,10 @@ object CaptureRuntimeState {
 
     fun setAccessibilityConnected(connected: Boolean) {
         _state.update { it.copy(isAccessibilityConnected = connected) }
+    }
+
+    fun setConsentDialogActive(active: Boolean) {
+        _state.update { it.copy(isConsentDialogActive = active) }
     }
 
     fun postStatus(message: String) {

@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
@@ -26,7 +27,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -39,11 +42,15 @@ import com.ghostcapture.app.data.GhostSettings
 import com.ghostcapture.app.data.RecordingResolution
 import com.ghostcapture.app.ui.theme.GhostIndigo
 import com.ghostcapture.app.update.UpdateInfo
+import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     settings: GhostSettings,
+    isOverlayActive: Boolean,
     updateInfo: UpdateInfo?,
     isCheckingUpdate: Boolean,
     downloadProgress: Float?,
@@ -52,6 +59,8 @@ fun SettingsScreen(
     onIdleOpacityChange: (Float) -> Unit,
     onTriggerSizeChange: (Int) -> Unit,
     onSnapEdgeChange: (EdgeSide) -> Unit,
+    onKeepAlwaysOnChange: (Boolean) -> Unit,
+    onLocateTrigger: () -> Unit,
     onHapticsChange: (Boolean) -> Unit,
     onResolutionChange: (RecordingResolution) -> Unit,
     onFpsChange: (Int) -> Unit,
@@ -109,21 +118,36 @@ fun SettingsScreen(
                     }
                 }
 
+                val opacitySliderState = rememberSliderState(settings.idleOpacity, 0, 0f..1f)
+                LaunchedEffect(settings.idleOpacity) {
+                    if (abs(opacitySliderState.value - settings.idleOpacity) > 0.005f) {
+                        opacitySliderState.value = settings.idleOpacity
+                    }
+                }
                 Slider(
-                    value = settings.idleOpacity,
-                    onValueChange = onIdleOpacityChange,
-                    valueRange = 0f..1f
+                    state = opacitySliderState,
+                    onValueChange = { value ->
+                        opacitySliderState.value = value
+                        onIdleOpacityChange(value)
+                    }
                 )
 
                 Text(
                     text = "Trigger Size: ${settings.triggerSizeDp} dp (recommended 40 dp)",
                     style = MaterialTheme.typography.bodyMedium
                 )
+                val sizeSliderState = rememberSliderState(settings.triggerSizeDp.toFloat(), 9, 36f..56f)
+                LaunchedEffect(settings.triggerSizeDp) {
+                    if (sizeSliderState.value.roundToInt() != settings.triggerSizeDp) {
+                        sizeSliderState.value = settings.triggerSizeDp.toFloat()
+                    }
+                }
                 Slider(
-                    value = settings.triggerSizeDp.toFloat(),
-                    onValueChange = { onTriggerSizeChange(it.roundToInt()) },
-                    valueRange = 36f..56f,
-                    steps = 9
+                    state = sizeSliderState,
+                    onValueChange = { value ->
+                        sizeSliderState.value = value
+                        onTriggerSizeChange(value.roundToInt())
+                    }
                 )
 
                 Text("Dock Edge", style = MaterialTheme.typography.bodyMedium)
@@ -135,6 +159,20 @@ fun SettingsScreen(
                             label = { Text(if (edge == EdgeSide.LEFT) "Left Edge" else "Right Edge") }
                         )
                     }
+                }
+
+                ToggleRow(
+                    title = "Keep Always On (Auto-Restore)",
+                    subtitle = "Keeps Ghost Trigger alive across Recents swipes and restores after reboot/update.",
+                    checked = settings.keepAlwaysOn,
+                    onCheckedChange = onKeepAlwaysOnChange
+                )
+
+                FilledTonalButton(
+                    onClick = onLocateTrigger,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (isOverlayActive) "Locate Trigger (Flash on Screen)" else "Show & Locate Trigger")
                 }
 
                 ToggleRow(
@@ -202,13 +240,21 @@ fun SettingsScreen(
                 if (settings.shakeToStop) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Shake Threshold: ${String.format("%.1f", settings.shakeThresholdG)} G",
+                        text = "Shake Threshold: ${String.format(Locale.US, "%.1f", settings.shakeThresholdG)} G",
                         style = MaterialTheme.typography.bodyMedium
                     )
+                    val shakeSliderState = rememberSliderState(settings.shakeThresholdG, 0, 1.8f..4.2f)
+                    LaunchedEffect(settings.shakeThresholdG) {
+                        if (abs(shakeSliderState.value - settings.shakeThresholdG) > 0.05f) {
+                            shakeSliderState.value = settings.shakeThresholdG
+                        }
+                    }
                     Slider(
-                        value = settings.shakeThresholdG,
-                        onValueChange = onShakeThresholdChange,
-                        valueRange = 1.8f..4.2f
+                        state = shakeSliderState,
+                        onValueChange = { value ->
+                            shakeSliderState.value = value
+                            onShakeThresholdChange(value)
+                        }
                     )
                 }
             }

@@ -1,5 +1,6 @@
-package com.ghostcapture.app.overlay
+﻿package com.ghostcapture.app.overlay
 
+import com.ghostcapture.app.util.runSafely
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.PendingIntent
@@ -7,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -36,6 +38,7 @@ import com.ghostcapture.app.data.GhostSettings
 import com.ghostcapture.app.service.GhostAccessibilityService
 import com.ghostcapture.app.service.RecordingService
 import com.ghostcapture.app.util.CaptureMath
+import com.ghostcapture.app.util.DisplayCompat
 import com.ghostcapture.app.util.HapticsHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,8 +54,8 @@ import kotlin.math.roundToInt
  *
  * Design rules from Technical Blueprint:
  * - TYPE_APPLICATION_OVERLAY without FLAG_SECURE (FLAG_SECURE produces a black box in MediaProjection!).
- * - Configurable 0%–100% idle opacity (recommended 0–15% Ghost Mode); even at 0% (Color.TRANSPARENT),
- *   the small 40dp × 40dp docked target still captures taps cleanly without blocking vertical Reels swipes.
+ * - Configurable 0%â€“100% idle opacity (recommended 0â€“15% Ghost Mode); even at 0% (Color.TRANSPARENT),
+ *   the small 40dp Ã— 40dp docked target still captures taps cleanly without blocking vertical Reels swipes.
  * - Single tap (GestureDetector.onSingleTapConfirmed): hides overlay for 2 frames -> screenshot -> haptic buzz.
  * - Double tap: starts/stops continuous recording with double haptic pulse; stays at 0% opacity while recording.
  * - Long press + drag: raises opacity to <= 80% (Android 12+ Untrusted Touch compliant) to reposition
@@ -75,12 +78,23 @@ class OverlayService : Service() {
     private var isDragging = false
     private var isHoveringDismiss = false
     private var isCapturingScreenshot = false
+    private var isLocatePulsing = false
     private var isOverlayAttached = false
 
     private var dragStartRawX = 0f
     private var dragStartRawY = 0f
     private var dragStartWinX = 0
     private var dragStartWinY = 0
+
+    private val locateFadeRunnable = Runnable {
+        if (!isOverlayAttached) return@Runnable
+        isLocatePulsing = false
+        val targetAlpha = computeVisualAlpha()
+        triggerDot.animate()
+            .alpha(targetAlpha)
+            .setDuration(350L)
+            .start()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -106,8 +120,29 @@ class OverlayService : Service() {
         if (!isOverlayAttached) {
             createAndAttachOverlay()
             observeStateFlows()
+            runLocatePulse()
+        } else if (intent?.action == ACTION_LOCATE) {
+            runLocatePulse()
         }
         return START_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!isOverlayAttached || isDragging) return
+        reclampAndSnapPosition()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep the Always-On Ghost Trigger alive when the user swipes GhostCapture from Recents.
+        if (currentSettings.keepAlwaysOn && Settings.canDrawOverlays(this) && isOverlayAttached) {
+            runSafely { startForegroundCompat() }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopOverlayAndSelf()
     }
 
     private fun startForegroundCompat() {
@@ -126,13 +161,10 @@ class OverlayService : Service() {
     @SuppressLint("ClickableViewAccessibility")
     private fun createAndAttachOverlay() {
         val sizePx = dpToPx(currentSettings.triggerSizeDp)
-        val screenBounds = windowManager.maximumWindowMetrics.bounds
-        val initialX = if (currentSettings.snapEdge == EdgeSide.LEFT) {
-            dpToPx(4)
-        } else {
-            screenBounds.width() - sizePx - dpToPx(4)
-        }
-        val initialY = (screenBounds.height() * currentSettings.triggerYFraction).roundToInt()
+        val screenBounds = DisplayCompat.getDisplayBounds(this)
+        val initialX = computeSnappedX(currentSettings.snapEdge, screenBounds.width(), sizePx)
+        val rawY = (screenBounds.height() * currentSettings.triggerYFraction).roundToInt()
+        val initialY = clampY(rawY, screenBounds.height(), sizePx)
 
         triggerParams = WindowManager.LayoutParams(
             sizePx,
@@ -227,47 +259,92 @@ class OverlayService : Service() {
                         triggerParams.height = sizePx
                     }
                     if (edgeChanged || sizeChanged) {
-                        val bounds = windowManager.maximumWindowMetrics.bounds
-                        triggerParams.x = if (settings.snapEdge == EdgeSide.LEFT) {
-                            dpToPx(4)
-                        } else {
-                            bounds.width() - triggerParams.width - dpToPx(4)
-                        }
-                        runCatching { windowManager.updateViewLayout(triggerContainer, triggerParams) }
+                        reclampAndSnapPosition()
                     }
-                    applyVisualOpacity()
+                    if (!isLocatePulsing) {
+                        applyVisualOpacity()
+                    }
                 }
             }
         }
 
         serviceScope.launch {
-            CaptureRuntimeState.state.collectLatest {
-                if (isOverlayAttached && !isDragging && !isCapturingScreenshot) {
-                    applyVisualOpacity()
+            CaptureRuntimeState.state.collectLatest { state ->
+                if (!isOverlayAttached) return@collectLatest
+                if (state.isConsentDialogActive) {
+                    triggerContainer.visibility = View.INVISIBLE
+                } else if (!isCapturingScreenshot) {
+                    triggerContainer.visibility = View.VISIBLE
+                    if (!isDragging && !isLocatePulsing) {
+                        applyVisualOpacity()
+                    }
                 }
             }
         }
     }
 
-    private fun applyVisualOpacity() {
-        if (!isOverlayAttached) return
+    private fun runLocatePulse() {
+        if (!isOverlayAttached || isDragging || isCapturingScreenshot) return
+        if (CaptureRuntimeState.state.value.isRecording || CaptureRuntimeState.state.value.isConsentDialogActive) return
+
+        mainHandler.removeCallbacks(locateFadeRunnable)
+        triggerDot.animate().cancel()
+        isLocatePulsing = true
+        val maxAllowed = getSystemMaxObscuringOpacity()
+        triggerDot.alpha = CaptureMath.clampObscuringAlpha(0.65f, maxAllowed)
+        mainHandler.postDelayed(locateFadeRunnable, 700L)
+    }
+
+    private fun computeVisualAlpha(): Float {
         val isRecording = CaptureRuntimeState.state.value.isRecording
         val maxAllowed = getSystemMaxObscuringOpacity()
 
-        val targetAlpha = when {
+        return when {
             isCapturingScreenshot -> 0f
             isDragging -> CaptureMath.clampObscuringAlpha(0.80f, maxAllowed)
             isRecording -> 0f // Invisible during recording so it never appears in the MP4
             else -> currentSettings.idleOpacity.coerceIn(0f, 1f)
         }
-        triggerDot.alpha = targetAlpha
+    }
+
+    private fun applyVisualOpacity() {
+        if (!isOverlayAttached) return
+        triggerDot.animate().cancel()
+        triggerDot.alpha = computeVisualAlpha()
+    }
+
+    private fun reclampAndSnapPosition() {
+        val bounds = DisplayCompat.getDisplayBounds(this)
+        triggerParams.x = computeSnappedX(currentSettings.snapEdge, bounds.width(), triggerParams.width)
+        val rawY = (bounds.height() * currentSettings.triggerYFraction).roundToInt()
+        triggerParams.y = clampY(rawY, bounds.height(), triggerParams.height)
+        runSafely { windowManager.updateViewLayout(triggerContainer, triggerParams) }
+    }
+
+    private fun computeSnappedX(edge: EdgeSide, boundsWidth: Int, viewWidth: Int): Int {
+        val edgeMargin = dpToPx(4)
+        return if (edge == EdgeSide.LEFT) {
+            edgeMargin
+        } else {
+            (boundsWidth - viewWidth - edgeMargin).coerceAtLeast(edgeMargin)
+        }
+    }
+
+    private fun clampY(rawY: Int, boundsHeight: Int, viewHeight: Int): Int {
+        val topSafe = dpToPx(36)
+        val bottomSafe = dpToPx(48)
+        val minY = topSafe.coerceAtMost((boundsHeight - viewHeight).coerceAtLeast(0))
+        val maxY = (boundsHeight - viewHeight - bottomSafe).coerceAtLeast(minY)
+        return rawY.coerceIn(minY, maxY)
     }
 
     private fun handleSingleTapScreenshot() {
         if (isCapturingScreenshot) return
         isCapturingScreenshot = true
+        mainHandler.removeCallbacks(locateFadeRunnable)
+        isLocatePulsing = false
 
-        // Hide overlay for 1–2 frames so it never appears in the screenshot
+        // Hide overlay for 1â€“2 frames so it never appears in the screenshot
         triggerContainer.visibility = View.INVISIBLE
 
         triggerContainer.postOnAnimation {
@@ -281,7 +358,7 @@ class OverlayService : Service() {
                     // Fallback: MediaProjection + ImageReader single-frame capture
                     mainHandler.postDelayed({
                         isCapturingScreenshot = false
-                        if (isOverlayAttached) {
+                        if (isOverlayAttached && !CaptureRuntimeState.state.value.isConsentDialogActive) {
                             triggerContainer.visibility = View.VISIBLE
                             applyVisualOpacity()
                         }
@@ -294,7 +371,7 @@ class OverlayService : Service() {
 
     private fun restoreAfterScreenshot(success: Boolean, message: String) {
         isCapturingScreenshot = false
-        if (isOverlayAttached) {
+        if (isOverlayAttached && !CaptureRuntimeState.state.value.isConsentDialogActive) {
             triggerContainer.visibility = View.VISIBLE
             applyVisualOpacity()
         }
@@ -317,6 +394,8 @@ class OverlayService : Service() {
     }
 
     private fun beginDragMode(rawX: Float, rawY: Float) {
+        mainHandler.removeCallbacks(locateFadeRunnable)
+        isLocatePulsing = false
         isDragging = true
         isHoveringDismiss = false
         dragStartRawX = rawX
@@ -332,7 +411,7 @@ class OverlayService : Service() {
     }
 
     private fun updateDragPosition(rawX: Float, rawY: Float) {
-        val bounds = windowManager.maximumWindowMetrics.bounds
+        val bounds = DisplayCompat.getDisplayBounds(this)
         val newX = (dragStartWinX + (rawX - dragStartRawX).roundToInt())
             .coerceIn(0, (bounds.width() - triggerParams.width).coerceAtLeast(0))
         val newY = (dragStartWinY + (rawY - dragStartRawY).roundToInt())
@@ -340,7 +419,7 @@ class OverlayService : Service() {
 
         triggerParams.x = newX
         triggerParams.y = newY
-        runCatching { windowManager.updateViewLayout(triggerContainer, triggerParams) }
+        runSafely { windowManager.updateViewLayout(triggerContainer, triggerParams) }
 
         val centerX = newX + triggerParams.width / 2f
         val centerY = newY + triggerParams.height / 2f
@@ -370,17 +449,13 @@ class OverlayService : Service() {
             return
         }
 
-        // Snap cleanly to nearest left or right edge
-        val bounds = windowManager.maximumWindowMetrics.bounds
+        // Snap cleanly to nearest left or right edge and clamp Y away from system bars
+        val bounds = DisplayCompat.getDisplayBounds(this)
         val centerX = triggerParams.x + triggerParams.width / 2
         val snapEdge = if (centerX < bounds.width() / 2) EdgeSide.LEFT else EdgeSide.RIGHT
-        val edgeMargin = dpToPx(4)
-        triggerParams.x = if (snapEdge == EdgeSide.LEFT) {
-            edgeMargin
-        } else {
-            bounds.width() - triggerParams.width - edgeMargin
-        }
-        runCatching { windowManager.updateViewLayout(triggerContainer, triggerParams) }
+        triggerParams.x = computeSnappedX(snapEdge, bounds.width(), triggerParams.width)
+        triggerParams.y = clampY(triggerParams.y, bounds.height(), triggerParams.height)
+        runSafely { windowManager.updateViewLayout(triggerContainer, triggerParams) }
 
         val yFraction = (triggerParams.y.toFloat() / bounds.height().coerceAtLeast(1))
             .coerceIn(0.05f, 0.90f)
@@ -398,10 +473,9 @@ class OverlayService : Service() {
 
         val zone = FrameLayout(this).apply {
             background = buildDismissDrawable(highlighted = false)
-            alpha = CaptureMath.clampObscuringAlpha(0.78f, maxAllowed)
             addView(
                 TextView(this@OverlayService).apply {
-                    text = "×"
+                    text = "Ã—"
                     setTextColor(Color.WHITE)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
                     gravity = Gravity.CENTER
@@ -424,11 +498,13 @@ class OverlayService : Service() {
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             y = dpToPx(56)
+            // Strict Android 12â€“16 Untrusted Touch compliance: set obscuring opacity on WindowManager.LayoutParams
+            alpha = CaptureMath.clampObscuringAlpha(0.78f, maxAllowed)
         }
 
         dismissZoneView = zone
         dismissZoneParams = params
-        runCatching { windowManager.addView(zone, params) }
+        runSafely { windowManager.addView(zone, params) }
     }
 
     private fun updateDismissZoneStyle(highlighted: Boolean) {
@@ -441,7 +517,7 @@ class OverlayService : Service() {
 
     private fun hideDismissZone() {
         dismissZoneView?.let { view ->
-            runCatching { windowManager.removeView(view) }
+            runSafely { windowManager.removeView(view) }
         }
         dismissZoneView = null
         dismissZoneParams = null
@@ -488,7 +564,7 @@ class OverlayService : Service() {
         return NotificationCompat.Builder(this, GhostCaptureApp.CHANNEL_OVERLAY)
             .setSmallIcon(R.drawable.ic_ghost_notif)
             .setContentTitle("Ghost Trigger active")
-            .setContentText("Single tap: screenshot • Double tap: record • Long press: move")
+            .setContentText("Single tap: screenshot â€¢ Double tap: record â€¢ Long press: move")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(0, "Hide Trigger", stopIntent)
@@ -496,9 +572,11 @@ class OverlayService : Service() {
     }
 
     private fun stopOverlayAndSelf() {
+        mainHandler.removeCallbacks(locateFadeRunnable)
+        isLocatePulsing = false
         hideDismissZone()
         if (isOverlayAttached) {
-            runCatching { windowManager.removeView(triggerContainer) }
+            runSafely { windowManager.removeView(triggerContainer) }
             isOverlayAttached = false
         }
         CaptureRuntimeState.setOverlayActive(false)
@@ -507,9 +585,11 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(locateFadeRunnable)
+        isLocatePulsing = false
         hideDismissZone()
         if (isOverlayAttached) {
-            runCatching { windowManager.removeView(triggerContainer) }
+            runSafely { windowManager.removeView(triggerContainer) }
             isOverlayAttached = false
         }
         CaptureRuntimeState.setOverlayActive(false)
@@ -529,10 +609,18 @@ class OverlayService : Service() {
         const val NOTIFICATION_ID = 2001
         const val ACTION_START = "com.ghostcapture.overlay.START"
         const val ACTION_STOP = "com.ghostcapture.overlay.STOP"
+        const val ACTION_LOCATE = "com.ghostcapture.overlay.LOCATE"
 
         fun start(context: Context) {
             val intent = Intent(context, OverlayService::class.java).apply {
                 action = ACTION_START
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun locate(context: Context) {
+            val intent = Intent(context, OverlayService::class.java).apply {
+                action = ACTION_LOCATE
             }
             ContextCompat.startForegroundService(context, intent)
         }

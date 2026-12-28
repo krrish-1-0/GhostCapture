@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccessibilityNew
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.FiberManualRecord
@@ -54,7 +55,8 @@ data class PermissionSummary(
     val canDrawOverlays: Boolean,
     val hasNotifications: Boolean,
     val hasRecordAudio: Boolean,
-    val isAccessibilityEnabled: Boolean
+    val isAccessibilityEnabled: Boolean,
+    val isIgnoringBatteryOptimizations: Boolean
 )
 
 @Composable
@@ -68,7 +70,8 @@ fun HomeScreen(
     onRequestOverlayPermission: () -> Unit,
     onRequestNotificationsPermission: () -> Unit,
     onRequestAudioPermission: () -> Unit,
-    onRequestAccessibility: () -> Unit
+    onRequestAccessibility: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -86,8 +89,17 @@ fun HomeScreen(
             )
         }
 
+        if (!permissions.isAccessibilityEnabled) {
+            item {
+                ZeroPopupBannerCard(onSetupAccessibility = onRequestAccessibility)
+            }
+        }
+
         item {
-            GestureGuideCard(shakeToStop = settings.shakeToStop)
+            GestureGuideCard(
+                shakeToStop = settings.shakeToStop,
+                isAccessibilityEnabled = permissions.isAccessibilityEnabled
+            )
         }
 
         item {
@@ -96,7 +108,8 @@ fun HomeScreen(
                 onRequestOverlay = onRequestOverlayPermission,
                 onRequestNotifications = onRequestNotificationsPermission,
                 onRequestAudio = onRequestAudioPermission,
-                onRequestAccessibility = onRequestAccessibility
+                onRequestAccessibility = onRequestAccessibility,
+                onRequestBatteryUnrestricted = onRequestBatteryUnrestricted
             )
         }
 
@@ -221,7 +234,50 @@ private fun HeroControlCard(
 }
 
 @Composable
-private fun GestureGuideCard(shakeToStop: Boolean) {
+private fun ZeroPopupBannerCard(onSetupAccessibility: () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Outlined.AccessibilityNew,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Zero-Popup Instant Screenshots",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+            Text(
+                text = "Turn on GhostCapture's Instant Screenshot service so single-tap screenshots capture immediately with zero \"Entire Screen\" popups. Double-tap video recording still uses Android 14+'s 1-tap \"Start now\" prompt (pre-selected to Entire Screen).",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+            Button(
+                onClick = onSetupAccessibility,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Enable Zero-Popup Screenshots")
+            }
+        }
+    }
+}
+
+@Composable
+private fun GestureGuideCard(
+    shakeToStop: Boolean,
+    isAccessibilityEnabled: Boolean
+) {
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -240,11 +296,27 @@ private fun GestureGuideCard(shakeToStop: Boolean) {
                 Spacer(Modifier.width(8.dp))
                 Text("Ghost-Mode Gestures", style = MaterialTheme.typography.titleMedium)
             }
-            GestureRow("Single Tap", "Auto-hides trigger for 2 frames, captures PNG, single haptic buzz.")
-            GestureRow("Double Tap", "Starts or stops H.264 + internal audio recording (0% trigger opacity).")
-            GestureRow("Long Press + Drag", "Raises opacity to 80% to snap to left/right edge or drop on Dismiss (×).")
+            GestureRow(
+                title = "Single Tap",
+                detail = if (isAccessibilityEnabled) {
+                    "Zero-popup PNG screenshot via Accessibility — auto-hides trigger for 2 frames with a single haptic buzz."
+                } else {
+                    "Auto-hides trigger for 2 frames and captures PNG (enable Accessibility above for zero popups)."
+                }
+            )
+            GestureRow(
+                title = "Double Tap",
+                detail = "Starts/stops H.264 + internal audio recording (1-tap \"Start now\" pre-selected to Entire Screen on Android 14+, 0% trigger opacity while recording)."
+            )
+            GestureRow(
+                title = "Long Press + Drag",
+                detail = "Raises opacity to 80% to snap to left/right edge or drop on Dismiss (×)."
+            )
             if (shakeToStop) {
-                GestureRow("Shake Phone", "Quickly stops active screen recording without touching the screen.")
+                GestureRow(
+                    title = "Shake Phone",
+                    detail = "Quickly stops active screen recording without touching the screen."
+                )
             }
         }
     }
@@ -272,7 +344,8 @@ private fun PermissionsCard(
     onRequestOverlay: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestAudio: () -> Unit,
-    onRequestAccessibility: () -> Unit
+    onRequestAccessibility: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -295,12 +368,25 @@ private fun PermissionsCard(
             )
 
             PermissionRow(
+                icon = Icons.Outlined.Bolt,
+                title = "Keep Always On (Unrestricted Battery)",
+                subtitle = if (permissions.isIgnoringBatteryOptimizations) {
+                    "Unrestricted battery active — trigger stays alive over every app."
+                } else {
+                    "Prevents Android from putting the floating Ghost Trigger to sleep."
+                },
+                granted = permissions.isIgnoringBatteryOptimizations,
+                actionLabel = "Allow",
+                onClick = onRequestBatteryUnrestricted
+            )
+
+            PermissionRow(
                 icon = Icons.Outlined.AccessibilityNew,
-                title = "Instant Screenshot Service (Optional)",
+                title = "Instant Screenshot Service (Zero Popups)",
                 subtitle = if (permissions.isAccessibilityEnabled) {
                     "Zero-popup single-tap screenshots active."
                 } else {
-                    "Zero-popup screenshots via AccessibilityService. Falls back to MediaProjection if off."
+                    "Eliminates \"Entire Screen\" popups for single-tap screenshots."
                 },
                 granted = permissions.isAccessibilityEnabled,
                 actionLabel = "Setup",
@@ -397,9 +483,9 @@ private fun LimitationsCard() {
                 Text("Android OS Guardrails", style = MaterialTheme.typography.titleMedium)
             }
             Text(
-                text = "• Protected Windows (FLAG_SECURE): Banking, DRM/OTT streaming, and private chat screens block capture at the OS level (producing black frames).\n" +
-                    "• Audio Opt-Out: Apps that set allowAudioPlaybackCapture=\"false\" record video without internal audio.\n" +
-                    "• Android 14–16 Security: Recording consent is requested once per session, and recording auto-saves cleanly if you lock your screen.",
+                text = "• Android 14–16 Capture Prompts: Single-tap screenshots need zero popups when Accessibility is enabled. Double-tap video recording uses Android's mandatory 1-tap \"Start now\" dialog (pre-selected to Entire Screen, and Ghost Trigger hides itself automatically so taps are never blocked).\n" +
+                    "• Protected Windows (FLAG_SECURE): Banking, DRM/OTT streaming, and private chat screens block capture at the OS level (producing black frames).\n" +
+                    "• Audio Opt-Out: Apps that set allowAudioPlaybackCapture=\"false\" record video without internal audio.",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

@@ -1,4 +1,4 @@
-package com.ghostcapture.app.util
+﻿package com.ghostcapture.app.util
 
 import android.content.Context
 import android.os.Build
@@ -21,7 +21,7 @@ object HapticsHelper {
     fun singlePulse(context: Context) {
         val vibrator = getVibrator(context) ?: return
         if (!vibrator.hasVibrator()) return
-        runCatching {
+        runSafely {
             vibrator.vibrate(
                 VibrationEffect.createOneShot(35L, VibrationEffect.DEFAULT_AMPLITUDE)
             )
@@ -32,7 +32,7 @@ object HapticsHelper {
     fun doublePulse(context: Context) {
         val vibrator = getVibrator(context) ?: return
         if (!vibrator.hasVibrator()) return
-        runCatching {
+        runSafely {
             val timings = longArrayOf(0L, 45L, 65L, 45L)
             val amplitudes = intArrayOf(0, 190, 0, 220)
             vibrator.vibrate(VibrationEffect.createWaveform(timings, amplitudes, -1))
@@ -43,7 +43,7 @@ object HapticsHelper {
     fun dragTick(context: Context) {
         val vibrator = getVibrator(context) ?: return
         if (!vibrator.hasVibrator()) return
-        runCatching {
+        runSafely {
             vibrator.vibrate(VibrationEffect.createOneShot(18L, 120))
         }
     }

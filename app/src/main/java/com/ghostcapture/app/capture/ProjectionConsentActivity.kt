@@ -24,6 +24,7 @@ class ProjectionConsentActivity : ComponentActivity() {
     private val consentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        CaptureRuntimeState.setConsentDialogActive(false)
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
             val action = if (mode == MODE_SCREENSHOT) {
@@ -47,6 +48,12 @@ class ProjectionConsentActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_RECORD
 
+        // Guard against duplicate recording launch
+        if (mode == MODE_RECORD && CaptureRuntimeState.state.value.isRecording) {
+            finish()
+            return
+        }
+
         val projectionManager = getSystemService(MediaProjectionManager::class.java)
         if (projectionManager == null) {
             CaptureRuntimeState.postStatus("MediaProjection unavailable on this device.")
@@ -54,16 +61,34 @@ class ProjectionConsentActivity : ComponentActivity() {
             return
         }
 
-        // On Android 14+ (API 34+), default directly to full-screen capture
+        // On Android 14+ (API 34+), pre-select Entire Screen via default display config
+        // with a safe fallback for non-standard OEM ROMs.
         val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            projectionManager.createScreenCaptureIntent(
-                MediaProjectionConfig.createConfigForDefaultDisplay()
-            )
+            runCatching {
+                projectionManager.createScreenCaptureIntent(
+                    MediaProjectionConfig.createConfigForDefaultDisplay()
+                )
+            }.getOrElse {
+                projectionManager.createScreenCaptureIntent()
+            }
         } else {
             projectionManager.createScreenCaptureIntent()
         }
 
-        consentLauncher.launch(captureIntent)
+        // Hide floating overlay while system consent dialog is visible to prevent Untrusted Touch blocks
+        CaptureRuntimeState.setConsentDialogActive(true)
+        runCatching {
+            consentLauncher.launch(captureIntent)
+        }.onFailure { err ->
+            CaptureRuntimeState.setConsentDialogActive(false)
+            CaptureRuntimeState.postStatus("Could not open screen capture prompt: ${err.message ?: "error"}")
+            finish()
+        }
+    }
+
+    override fun onDestroy() {
+        CaptureRuntimeState.setConsentDialogActive(false)
+        super.onDestroy()
     }
 
     companion object {
@@ -72,6 +97,7 @@ class ProjectionConsentActivity : ComponentActivity() {
         const val MODE_SCREENSHOT = "mode_screenshot"
 
         fun launchForRecording(context: Context) {
+            if (CaptureRuntimeState.state.value.isRecording) return
             val intent = Intent(context, ProjectionConsentActivity::class.java).apply {
                 putExtra(EXTRA_MODE, MODE_RECORD)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)

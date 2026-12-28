@@ -1,5 +1,6 @@
-package com.ghostcapture.app.data
+﻿package com.ghostcapture.app.data
 
+import com.ghostcapture.app.util.runSafely
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -66,7 +67,7 @@ object MediaRepository {
             CaptureRuntimeState.notifyMediaChanged()
             uri
         } catch (e: Exception) {
-            runCatching { resolver.delete(uri, null, null) }
+            runSafely { resolver.delete(uri, null, null) }
             null
         }
     }
@@ -89,7 +90,7 @@ object MediaRepository {
         val pfd = try {
             resolver.openFileDescriptor(uri, "rw")
         } catch (e: Exception) {
-            runCatching { resolver.delete(uri, null, null) }
+            runSafely { resolver.delete(uri, null, null) }
             null
         } ?: return null
 
@@ -100,14 +101,14 @@ object MediaRepository {
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.IS_PENDING, 0)
         }
-        runCatching {
+        runSafely {
             context.contentResolver.update(uri, values, null, null)
         }
         CaptureRuntimeState.notifyMediaChanged()
     }
 
     fun discardRecording(context: Context, uri: Uri) {
-        runCatching {
+        runSafely {
             context.contentResolver.delete(uri, null, null)
         }
     }
@@ -125,7 +126,7 @@ object MediaRepository {
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT
         )
-        runCatching {
+        runSafely {
             resolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 imageProjection,
@@ -168,7 +169,7 @@ object MediaRepository {
             MediaStore.Video.Media.WIDTH,
             MediaStore.Video.Media.HEIGHT
         )
-        runCatching {
+        runSafely {
             resolver.query(
                 MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                 videoProjection,

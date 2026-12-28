@@ -1,8 +1,9 @@
-package com.ghostcapture.app
+﻿package com.ghostcapture.app
 
+import com.ghostcapture.app.util.runSafely
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -38,7 +39,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ghostcapture.app.capture.ProjectionConsentActivity
 import com.ghostcapture.app.data.CaptureRuntimeState
@@ -54,6 +54,7 @@ import com.ghostcapture.app.ui.screens.SettingsScreen
 import com.ghostcapture.app.ui.theme.GhostCaptureTheme
 import com.ghostcapture.app.update.AppUpdater
 import com.ghostcapture.app.update.UpdateInfo
+import com.ghostcapture.app.util.PermissionHelper
 import kotlinx.coroutines.launch
 
 private enum class MainTab(val label: String, val icon: ImageVector) {
@@ -81,6 +82,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleAutoStartOverlayIntent(intent)
 
         val settingsRepo = (application as GhostCaptureApp).settingsRepository
 
@@ -93,10 +95,17 @@ class MainActivity : ComponentActivity() {
                     onOpenOverlaySettings = ::openOverlaySettings,
                     onRequestNotifications = ::requestNotificationPermission,
                     onRequestAudio = ::requestAudioPermission,
-                    onOpenAccessibilitySettings = ::openAccessibilitySettings
+                    onOpenAccessibilitySettings = ::openAccessibilitySettings,
+                    onRequestBatteryUnrestricted = ::requestUnrestrictedBattery
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAutoStartOverlayIntent(intent)
     }
 
     override fun onResume() {
@@ -104,20 +113,22 @@ class MainActivity : ComponentActivity() {
         permissionRefreshTick++
     }
 
-    private fun readPermissionSummary(): PermissionSummary {
-        val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
-                PackageManager.PERMISSION_GRANTED
-        } else {
-            true
+    private fun handleAutoStartOverlayIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_AUTO_START_OVERLAY, false) == true) {
+            if (PermissionHelper.canDrawOverlays(this)) {
+                OverlayService.start(applicationContext)
+            }
+            intent.removeExtra(EXTRA_AUTO_START_OVERLAY)
         }
-        val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun readPermissionSummary(): PermissionSummary {
         return PermissionSummary(
-            canDrawOverlays = Settings.canDrawOverlays(this),
-            hasNotifications = hasNotif,
-            hasRecordAudio = hasAudio,
-            isAccessibilityEnabled = GhostAccessibilityService.isConnected
+            canDrawOverlays = PermissionHelper.canDrawOverlays(this),
+            hasNotifications = PermissionHelper.hasNotificationsPermission(this),
+            hasRecordAudio = PermissionHelper.hasRecordAudioPermission(this),
+            isAccessibilityEnabled = PermissionHelper.isAccessibilityServiceEnabled(this),
+            isIgnoringBatteryOptimizations = PermissionHelper.isIgnoringBatteryOptimizations(this)
         )
     }
 
@@ -142,6 +153,25 @@ class MainActivity : ComponentActivity() {
     private fun openAccessibilitySettings() {
         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
     }
+
+    @SuppressLint("BatteryLife")
+    private fun requestUnrestrictedBattery() {
+        val directIntent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName")
+        )
+        runCatching {
+            startActivity(directIntent)
+        }.onFailure {
+            runSafely {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        }
+    }
+
+    companion object {
+        const val EXTRA_AUTO_START_OVERLAY = "extra_auto_start_overlay"
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -153,7 +183,8 @@ private fun GhostCaptureRoot(
     onOpenOverlaySettings: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestAudio: () -> Unit,
-    onOpenAccessibilitySettings: () -> Unit
+    onOpenAccessibilitySettings: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
@@ -232,7 +263,7 @@ private fun GhostCaptureRoot(
                     permissions = permissions,
                     onToggleOverlay = { enable ->
                         if (enable) {
-                            if (Settings.canDrawOverlays(context)) {
+                            if (PermissionHelper.canDrawOverlays(context)) {
                                 OverlayService.start(context)
                             } else {
                                 onOpenOverlaySettings()
@@ -259,7 +290,8 @@ private fun GhostCaptureRoot(
                     onRequestOverlayPermission = onOpenOverlaySettings,
                     onRequestNotificationsPermission = onRequestNotifications,
                     onRequestAudioPermission = onRequestAudio,
-                    onRequestAccessibility = { showA11yDisclosure = true }
+                    onRequestAccessibility = { showA11yDisclosure = true },
+                    onRequestBatteryUnrestricted = onRequestBatteryUnrestricted
                 )
 
                 MainTab.GALLERY -> GalleryScreen(
@@ -269,6 +301,7 @@ private fun GhostCaptureRoot(
 
                 MainTab.SETTINGS -> SettingsScreen(
                     settings = settings,
+                    isOverlayActive = runtime.isOverlayActive,
                     updateInfo = updateInfo,
                     isCheckingUpdate = isCheckingUpdate,
                     downloadProgress = downloadProgress,
@@ -314,6 +347,15 @@ private fun GhostCaptureRoot(
                     onIdleOpacityChange = { v -> scope.launch { settingsRepo.setIdleOpacity(v) } },
                     onTriggerSizeChange = { dp -> scope.launch { settingsRepo.setTriggerSizeDp(dp) } },
                     onSnapEdgeChange = { edge -> scope.launch { settingsRepo.setSnapEdge(edge) } },
+                    onKeepAlwaysOnChange = { enabled -> scope.launch { settingsRepo.setKeepAlwaysOn(enabled) } },
+                    onLocateTrigger = {
+                        if (PermissionHelper.canDrawOverlays(context)) {
+                            OverlayService.locate(context)
+                            CaptureRuntimeState.postStatus("Flashing Ghost Trigger on screen.")
+                        } else {
+                            onOpenOverlaySettings()
+                        }
+                    },
                     onHapticsChange = { enabled -> scope.launch { settingsRepo.setHapticFeedback(enabled) } },
                     onResolutionChange = { res -> scope.launch { settingsRepo.setRecordingResolution(res) } },
                     onFpsChange = { fps -> scope.launch { settingsRepo.setRecordingFps(fps) } },

@@ -53,6 +53,11 @@ class RecordingService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ FGS timeout safety: cleanly finalize the MP4 before stopping
+        handleStopRecording()
+    }
+
     private fun handleStartRecording(intent: Intent) {
         if (recorder != null) return
 
