@@ -53,7 +53,7 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk "GhostCapture-v${VER_NAME}.apk"
 
       - name: Upload APK build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: GhostCapture-v${{ steps.version.outputs.name }}-apk
           path: GhostCapture-v${{ steps.version.outputs.name }}.apk
