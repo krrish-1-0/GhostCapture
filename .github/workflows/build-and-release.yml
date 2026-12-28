@@ -38,7 +38,9 @@ jobs:
           "$SDKMANAGER" "platforms;android-37.2" "platforms;android-37.1"
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --console=plain --no-daemon -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g"
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --console=plain --no-daemon -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g"
 
       - name: Assemble debug APK
         run: ./gradlew :app:assembleDebug --console=plain --no-daemon -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g"
