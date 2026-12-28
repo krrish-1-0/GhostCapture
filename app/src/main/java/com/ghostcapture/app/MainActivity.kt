@@ -1,0 +1,285 @@
+package com.ghostcapture.app
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ghostcapture.app.capture.ProjectionConsentActivity
+import com.ghostcapture.app.data.CaptureRuntimeState
+import com.ghostcapture.app.data.GhostSettings
+import com.ghostcapture.app.overlay.OverlayService
+import com.ghostcapture.app.service.GhostAccessibilityService
+import com.ghostcapture.app.service.RecordingService
+import com.ghostcapture.app.ui.components.AccessibilityDisclosureDialog
+import com.ghostcapture.app.ui.screens.GalleryScreen
+import com.ghostcapture.app.ui.screens.HomeScreen
+import com.ghostcapture.app.ui.screens.PermissionSummary
+import com.ghostcapture.app.ui.screens.SettingsScreen
+import com.ghostcapture.app.ui.theme.GhostCaptureTheme
+import kotlinx.coroutines.launch
+
+private enum class MainTab(val label: String, val icon: ImageVector) {
+    HOME("Control", Icons.Outlined.Home),
+    GALLERY("Gallery", Icons.Outlined.PhotoLibrary),
+    SETTINGS("Settings", Icons.Outlined.Tune)
+}
+
+class MainActivity : ComponentActivity() {
+
+    private var permissionRefreshTick by mutableIntStateOf(0)
+
+    private val notificationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        permissionRefreshTick++
+    }
+
+    private val audioPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        permissionRefreshTick++
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        val settingsRepo = (application as GhostCaptureApp).settingsRepository
+
+        setContent {
+            GhostCaptureTheme {
+                GhostCaptureRoot(
+                    settingsRepo = settingsRepo,
+                    permissionRefreshTick = permissionRefreshTick,
+                    readPermissions = { readPermissionSummary() },
+                    onOpenOverlaySettings = ::openOverlaySettings,
+                    onRequestNotifications = ::requestNotificationPermission,
+                    onRequestAudio = ::requestAudioPermission,
+                    onOpenAccessibilitySettings = ::openAccessibilitySettings
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        permissionRefreshTick++
+    }
+
+    private fun readPermissionSummary(): PermissionSummary {
+        val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        return PermissionSummary(
+            canDrawOverlays = Settings.canDrawOverlays(this),
+            hasNotifications = hasNotif,
+            hasRecordAudio = hasAudio,
+            isAccessibilityEnabled = GhostAccessibilityService.isConnected
+        )
+    }
+
+    private fun openOverlaySettings() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+        )
+        startActivity(intent)
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun requestAudioPermission() {
+        audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    private fun openAccessibilitySettings() {
+        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GhostCaptureRoot(
+    settingsRepo: com.ghostcapture.app.data.SettingsRepository,
+    permissionRefreshTick: Int,
+    readPermissions: () -> PermissionSummary,
+    onOpenOverlaySettings: () -> Unit,
+    onRequestNotifications: () -> Unit,
+    onRequestAudio: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val runtime by CaptureRuntimeState.state.collectAsStateWithLifecycle()
+    val settings by settingsRepo.settingsFlow.collectAsStateWithLifecycle(initialValue = GhostSettings())
+
+    var currentTab by remember { mutableStateOf(MainTab.HOME) }
+    var showA11yDisclosure by remember { mutableStateOf(false) }
+
+    val permissions = remember(permissionRefreshTick, runtime.isAccessibilityConnected) {
+        readPermissions()
+    }
+
+    LaunchedEffect(runtime.lastStatusMessage) {
+        val msg = runtime.lastStatusMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            CaptureRuntimeState.clearStatus()
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            CenterAlignedTopAppBar(
+                title = {
+                    Text(
+                        text = when (currentTab) {
+                            MainTab.HOME -> "GhostCapture"
+                            MainTab.GALLERY -> "Captures"
+                            MainTab.SETTINGS -> "Settings"
+                        }
+                    )
+                },
+                colors = TopAppBarDefaults.centerAlignedTopAppBarColors()
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            NavigationBar {
+                MainTab.entries.forEach { tab ->
+                    NavigationBarItem(
+                        selected = currentTab == tab,
+                        onClick = { currentTab = tab },
+                        icon = { Icon(tab.icon, contentDescription = tab.label) },
+                        label = { Text(tab.label) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (currentTab) {
+                MainTab.HOME -> HomeScreen(
+                    runtime = runtime,
+                    settings = settings,
+                    permissions = permissions,
+                    onToggleOverlay = { enable ->
+                        if (enable) {
+                            if (Settings.canDrawOverlays(context)) {
+                                OverlayService.start(context)
+                            } else {
+                                onOpenOverlaySettings()
+                            }
+                        } else {
+                            OverlayService.stop(context)
+                        }
+                    },
+                    onQuickScreenshot = {
+                        val handled = GhostAccessibilityService.requestScreenshot { _, msg ->
+                            CaptureRuntimeState.postStatus(msg)
+                        }
+                        if (!handled) {
+                            ProjectionConsentActivity.launchForScreenshot(context)
+                        }
+                    },
+                    onToggleRecording = {
+                        if (runtime.isRecording) {
+                            RecordingService.requestStop(context)
+                        } else {
+                            ProjectionConsentActivity.launchForRecording(context)
+                        }
+                    },
+                    onRequestOverlayPermission = onOpenOverlaySettings,
+                    onRequestNotificationsPermission = onRequestNotifications,
+                    onRequestAudioPermission = onRequestAudio,
+                    onRequestAccessibility = { showA11yDisclosure = true }
+                )
+
+                MainTab.GALLERY -> GalleryScreen(
+                    mediaChangeCounter = runtime.mediaChangeCounter,
+                    onStatusMessage = { msg -> CaptureRuntimeState.postStatus(msg) }
+                )
+
+                MainTab.SETTINGS -> SettingsScreen(
+                    settings = settings,
+                    onIdleOpacityChange = { v -> scope.launch { settingsRepo.setIdleOpacity(v) } },
+                    onTriggerSizeChange = { dp -> scope.launch { settingsRepo.setTriggerSizeDp(dp) } },
+                    onSnapEdgeChange = { edge -> scope.launch { settingsRepo.setSnapEdge(edge) } },
+                    onHapticsChange = { enabled -> scope.launch { settingsRepo.setHapticFeedback(enabled) } },
+                    onResolutionChange = { res -> scope.launch { settingsRepo.setRecordingResolution(res) } },
+                    onFpsChange = { fps -> scope.launch { settingsRepo.setRecordingFps(fps) } },
+                    onBitrateChange = { mbps -> scope.launch { settingsRepo.setVideoBitrateMbps(mbps) } },
+                    onInternalAudioChange = { enabled -> scope.launch { settingsRepo.setCaptureInternalAudio(enabled) } },
+                    onShakeToStopChange = { enabled -> scope.launch { settingsRepo.setShakeToStop(enabled) } },
+                    onShakeThresholdChange = { g -> scope.launch { settingsRepo.setShakeThresholdG(g) } }
+                )
+            }
+        }
+    }
+
+    if (showA11yDisclosure) {
+        AccessibilityDisclosureDialog(
+            onAgree = {
+                showA11yDisclosure = false
+                scope.launch { settingsRepo.setAccessibilityDisclosureAccepted(true) }
+                onOpenAccessibilitySettings()
+            },
+            onDecline = {
+                showA11yDisclosure = false
+                scope.launch { settingsRepo.setAccessibilityDisclosureAccepted(false) }
+                CaptureRuntimeState.postStatus("Accessibility declined. Using MediaProjection fallback.")
+            }
+        )
+    }
+}

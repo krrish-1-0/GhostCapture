@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GhostCapture</string>
+    <string name="accessibility_service_label">GhostCapture Instant Screenshot</string>
+    <string name="accessibility_service_description">Allows GhostCapture to capture instant single-tap screenshots on your device when you tap the floating Ghost Trigger, without repeated system popups. GhostCapture does not read screen text, collect personal data, or transmit anything off your device.</string>
+</resources>
