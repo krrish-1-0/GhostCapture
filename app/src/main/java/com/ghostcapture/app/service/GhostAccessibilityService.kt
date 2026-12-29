@@ -3,15 +3,28 @@ package com.ghostcapture.app.service
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Bitmap
 import android.os.Build
+import android.provider.Settings
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import com.ghostcapture.app.GhostCaptureApp
 import com.ghostcapture.app.data.CaptureRuntimeState
 import com.ghostcapture.app.data.MediaRepository
+import com.ghostcapture.app.overlay.OverlayService
+import com.ghostcapture.app.util.runSafely
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 
 /**
  * AccessibilityService providing zero-popup single-tap screenshots on Android 11+ (API 30+),
  * with GLOBAL_ACTION_TAKE_SCREENSHOT fallback on Android 10 (API 29).
+ *
+ * Also restores the Always-On Ghost Trigger overlay when Android rebinds the service after
+ * an OEM task killer terminates the app process on Recents swipe.
  *
  * Google Play Compliance:
  * - Does NOT set isAccessibilityTool="true".
@@ -20,12 +33,28 @@ import java.util.concurrent.Executors
  */
 class GhostAccessibilityService : AccessibilityService() {
 
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val captureExecutor = Executors.newSingleThreadExecutor()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         CaptureRuntimeState.setAccessibilityConnected(true)
+        restoreOverlayIfDesired()
+    }
+
+    private fun restoreOverlayIfDesired() {
+        serviceScope.launch {
+            if (!Settings.canDrawOverlays(applicationContext)) return@launch
+            val app = applicationContext as? GhostCaptureApp ?: return@launch
+            val settings = runCatching { app.settingsRepository.settingsFlow.first() }.getOrNull() ?: return@launch
+            if (settings.keepAlwaysOn &&
+                settings.overlayDesiredActive &&
+                !CaptureRuntimeState.state.value.isOverlayActive
+            ) {
+                runSafely { OverlayService.start(applicationContext) }
+            }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -45,6 +74,7 @@ class GhostAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         instance = null
         CaptureRuntimeState.setAccessibilityConnected(false)
+        serviceScope.cancel()
         captureExecutor.shutdownNow()
         super.onDestroy()
     }

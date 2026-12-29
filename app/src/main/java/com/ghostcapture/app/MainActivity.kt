@@ -205,17 +205,60 @@ private fun GhostCaptureRoot(
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
+    var pendingInstallFile by remember { mutableStateOf<java.io.File?>(null) }
 
     val permissions = remember(permissionRefreshTick, runtime.isAccessibilityConnected) {
         readPermissions()
     }
 
-    // Automatic silent update check on app launch
+    // Auto-resume APK install immediately after the user grants "Install unknown apps"
+    LaunchedEffect(permissionRefreshTick) {
+        val apkFile = pendingInstallFile
+        if (apkFile != null && apkFile.exists() && context.packageManager.canRequestPackageInstalls()) {
+            pendingInstallFile = null
+            runSafely { AppUpdater.installApk(context, apkFile) }
+        }
+    }
+
+    // Auto-restore Always-On overlay on app launch if user left it active
+    LaunchedEffect(settings.keepAlwaysOn, settings.overlayDesiredActive, permissions.canDrawOverlays) {
+        if (settings.keepAlwaysOn &&
+            settings.overlayDesiredActive &&
+            permissions.canDrawOverlays &&
+            !runtime.isOverlayActive
+        ) {
+            runSafely { OverlayService.start(context.applicationContext) }
+        }
+    }
+
+    // Automatic update check on app launch
     LaunchedEffect(Unit) {
         AppUpdater.checkForUpdate().onSuccess { info ->
             updateInfo = info
             if (info.isNewerThanCurrent) {
-                CaptureRuntimeState.postStatus("Update v${info.versionName} available in Settings!")
+                CaptureRuntimeState.postStatus("Update v${info.versionName} ready — tap Update Now!")
+            }
+        }
+    }
+
+    val handleInstallUpdate: (UpdateInfo) -> Unit = { info ->
+        scope.launch {
+            downloadProgress = 0f
+            AppUpdater.downloadApk(
+                context = context,
+                apkUrl = info.apkUrl,
+                versionName = info.versionName,
+                onProgress = { p -> downloadProgress = p }
+            ).onSuccess { apkFile ->
+                downloadProgress = null
+                val started = AppUpdater.installApk(context, apkFile)
+                if (!started) {
+                    pendingInstallFile = apkFile
+                    CaptureRuntimeState.postStatus("Allow \"Install unknown apps\" — install will resume automatically when you return.")
+                }
+            }.onFailure { err ->
+                downloadProgress = null
+                CaptureRuntimeState.postStatus("Download failed: ${err.message ?: "error"}")
             }
         }
     }
@@ -275,14 +318,19 @@ private fun GhostCaptureRoot(
                     runtime = runtime,
                     settings = settings,
                     permissions = permissions,
+                    updateInfo = updateInfo,
+                    downloadProgress = downloadProgress,
+                    onInstallUpdate = handleInstallUpdate,
                     onToggleOverlay = { enable ->
                         if (enable) {
                             if (PermissionHelper.canDrawOverlays(context)) {
+                                scope.launch { settingsRepo.setOverlayDesiredActive(true) }
                                 OverlayService.start(context)
                             } else {
                                 onOpenOverlaySettings()
                             }
                         } else {
+                            scope.launch { settingsRepo.setOverlayDesiredActive(false) }
                             OverlayService.stop(context)
                         }
                     },
@@ -342,26 +390,7 @@ private fun GhostCaptureRoot(
                             isCheckingUpdate = false
                         }
                     },
-                    onInstallUpdate = { info ->
-                        scope.launch {
-                            downloadProgress = 0f
-                            AppUpdater.downloadApk(
-                                context = context,
-                                apkUrl = info.apkUrl,
-                                versionName = info.versionName,
-                                onProgress = { p -> downloadProgress = p }
-                            ).onSuccess { apkFile ->
-                                downloadProgress = null
-                                val started = AppUpdater.installApk(context, apkFile)
-                                if (!started) {
-                                    CaptureRuntimeState.postStatus("Allow \"Install unknown apps\" and tap Install again.")
-                                }
-                            }.onFailure { err ->
-                                downloadProgress = null
-                                CaptureRuntimeState.postStatus("Download failed: ${err.message ?: "error"}")
-                            }
-                        }
-                    },
+                    onInstallUpdate = handleInstallUpdate,
                     onIdleOpacityChange = { v -> scope.launch { settingsRepo.setIdleOpacity(v) } },
                     onTriggerSizeChange = { dp -> scope.launch { settingsRepo.setTriggerSizeDp(dp) } },
                     onSnapEdgeChange = { edge -> scope.launch { settingsRepo.setSnapEdge(edge) } },

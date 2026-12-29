@@ -1,17 +1,16 @@
-﻿package com.ghostcapture.app.service
+package com.ghostcapture.app.service
 
-import com.ghostcapture.app.util.runSafely
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import com.ghostcapture.app.GhostCaptureApp
 import com.ghostcapture.app.MainActivity
 import com.ghostcapture.app.R
+import com.ghostcapture.app.data.CaptureRuntimeState
 import com.ghostcapture.app.overlay.OverlayService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,15 +18,18 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
- * Restores the Always-On Ghost Trigger after device reboot or app update when enabled.
- * Respects Android 15+ FGS_BOOT_COMPLETED_RESTRICTIONS by posting a one-tap resume
- * notification on API 35+ rather than risking ForegroundServiceStartNotAllowedException.
+ * Restores the Always-On Ghost Trigger after Recents swipe, process death, device reboot, or app update.
+ * Because the app holds SYSTEM_ALERT_WINDOW, Android exempts it from background FGS start restrictions;
+ * if an OEM or Android 15+ BOOT_COMPLETED rule still blocks the start, a one-tap resume notification is posted.
  */
 class OverlayRestartReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
+        if (action != ACTION_RESTART_OVERLAY &&
+            action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED
+        ) {
             return
         }
         if (!Settings.canDrawOverlays(context)) return
@@ -38,11 +40,13 @@ class OverlayRestartReceiver : BroadcastReceiver() {
                 val app = context.applicationContext as? GhostCaptureApp ?: return@launch
                 val settings = app.settingsRepository.settingsFlow.first()
                 if (!settings.keepAlwaysOn) return@launch
+                if (action == ACTION_RESTART_OVERLAY && !settings.overlayDesiredActive) return@launch
+                if (CaptureRuntimeState.state.value.isOverlayActive) return@launch
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                runCatching {
+                    OverlayService.start(context.applicationContext)
+                }.onFailure {
                     postResumeNotification(context)
-                } else {
-                    runSafely { OverlayService.start(context.applicationContext) }
                 }
             } finally {
                 pendingResult.finish()
@@ -69,5 +73,9 @@ class OverlayRestartReceiver : BroadcastReceiver() {
             .setContentIntent(resumeIntent)
             .build()
         nm.notify(2099, notif)
+    }
+
+    companion object {
+        const val ACTION_RESTART_OVERLAY = "com.ghostcapture.action.RESTART_OVERLAY"
     }
 }

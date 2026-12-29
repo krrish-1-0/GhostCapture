@@ -30,6 +30,7 @@ data class GhostSettings(
     val snapEdge: EdgeSide = EdgeSide.RIGHT,
     val triggerYFraction: Float = 0.45f,
     val keepAlwaysOn: Boolean = true,
+    val overlayDesiredActive: Boolean = false,
     val hapticFeedback: Boolean = true,
     val recordingResolution: RecordingResolution = RecordingResolution.P1080,
     val recordingFps: Int = 30,
@@ -48,6 +49,7 @@ class SettingsRepository(private val context: Context) {
         val SNAP_EDGE = stringPreferencesKey("snap_edge")
         val TRIGGER_Y_FRACTION = floatPreferencesKey("trigger_y_fraction")
         val KEEP_ALWAYS_ON = booleanPreferencesKey("keep_always_on")
+        val OVERLAY_DESIRED_ACTIVE = booleanPreferencesKey("overlay_desired_active")
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
         val RECORDING_RESOLUTION = stringPreferencesKey("recording_resolution")
         val RECORDING_FPS = intPreferencesKey("recording_fps")
@@ -66,6 +68,7 @@ class SettingsRepository(private val context: Context) {
                 ?: EdgeSide.RIGHT,
             triggerYFraction = (prefs[Keys.TRIGGER_Y_FRACTION] ?: 0.45f).coerceIn(0.05f, 0.90f),
             keepAlwaysOn = prefs[Keys.KEEP_ALWAYS_ON] ?: true,
+            overlayDesiredActive = prefs[Keys.OVERLAY_DESIRED_ACTIVE] ?: false,
             hapticFeedback = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
             recordingResolution = prefs[Keys.RECORDING_RESOLUTION]?.let {
                 runCatching { RecordingResolution.valueOf(it) }.getOrNull()
@@ -100,6 +103,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setKeepAlwaysOn(enabled: Boolean) {
         context.ghostDataStore.edit { it[Keys.KEEP_ALWAYS_ON] = enabled }
+    }
+
+    suspend fun setOverlayDesiredActive(active: Boolean) {
+        context.ghostDataStore.edit { it[Keys.OVERLAY_DESIRED_ACTIVE] = active }
     }
 
     suspend fun setHapticFeedback(enabled: Boolean) {

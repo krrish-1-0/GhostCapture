@@ -1,6 +1,6 @@
-﻿{
-    "latest_version":  3,
-    "version_name":  "1.1.1",
-    "apk_url":  "https://github.com/krrish-1-0/GhostCapture/releases/download/v1.1.1/GhostCapture-v1.1.1.apk",
-    "release_notes":  "GhostCapture v1.1.1: Complete reliability & bug-fix release — overlay persists after closing app (stopWithTask=false, FLAG_NOT_TOUCH_MODAL, saved position restore, 3s screenshot watchdog, visible red recording indicator), zero screen-share popups on 1-tap screenshots with instant Gallery metadata, reliable 2-tap screen recording (debounced ACTION_UP double-tap, BAL fallback notification, zero-based monotonic A/V PTS rebasing, full EOS drain, 720p encoder fallback, MP4 integrity verification, off-main-thread start), remembered Accessibility disclosure, singleton Gallery ImageLoader, and 0 Android Lint errors."
+{
+    "latest_version":  4,
+    "version_name":  "1.1.2",
+    "apk_url":  "https://github.com/krrish-1-0/GhostCapture/releases/download/v1.1.2/GhostCapture-v1.1.2.apk",
+    "release_notes":  "GhostCapture v1.1.2: Always-in-background overlay auto-restart after closing/swiping app from Recents (AlarmManager + Accessibility watchdog + persisted overlay state), 1-tap Home auto-update banner with auto-resume APK install, BOM-safe cache-busted update checker, and atomic APK downloads."
 }

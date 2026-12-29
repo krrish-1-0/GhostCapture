@@ -32,8 +32,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -48,6 +50,7 @@ import com.ghostcapture.app.data.CaptureStatusSnapshot
 import com.ghostcapture.app.data.GhostSettings
 import com.ghostcapture.app.ui.theme.GhostGreen
 import com.ghostcapture.app.ui.theme.GhostRed
+import com.ghostcapture.app.update.UpdateInfo
 import com.ghostcapture.app.util.CaptureMath
 import kotlin.math.roundToInt
 
@@ -65,6 +68,9 @@ fun HomeScreen(
     runtime: CaptureStatusSnapshot,
     settings: GhostSettings,
     permissions: PermissionSummary,
+    updateInfo: UpdateInfo?,
+    downloadProgress: Float?,
+    onInstallUpdate: (UpdateInfo) -> Unit,
     onToggleOverlay: (Boolean) -> Unit,
     onQuickScreenshot: () -> Unit,
     onToggleRecording: () -> Unit,
@@ -79,6 +85,16 @@ fun HomeScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (updateInfo?.isNewerThanCurrent == true) {
+            item {
+                HomeUpdateBannerCard(
+                    updateInfo = updateInfo,
+                    downloadProgress = downloadProgress,
+                    onInstallUpdate = { onInstallUpdate(updateInfo) }
+                )
+            }
+        }
+
         item {
             HeroControlCard(
                 runtime = runtime,
@@ -507,6 +523,64 @@ private fun LimitationsCard() {
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+@Composable
+private fun HomeUpdateBannerCard(
+    updateInfo: UpdateInfo,
+    downloadProgress: Float?,
+    onInstallUpdate: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Outlined.SystemUpdate,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "Update v${updateInfo.versionName} Available",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+            if (updateInfo.releaseNotes.isNotBlank()) {
+                Text(
+                    text = updateInfo.releaseNotes,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+            if (downloadProgress != null) {
+                LinearProgressIndicator(
+                    progress = { downloadProgress.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "Downloading update… ${(downloadProgress * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            } else {
+                Button(
+                    onClick = onInstallUpdate,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Download & Install v${updateInfo.versionName}")
+                }
+            }
         }
     }
 }

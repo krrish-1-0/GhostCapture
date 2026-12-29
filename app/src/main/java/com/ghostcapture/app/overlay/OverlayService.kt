@@ -1,6 +1,7 @@
 package com.ghostcapture.app.overlay
 
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -41,6 +42,7 @@ import com.ghostcapture.app.data.EdgeSide
 import com.ghostcapture.app.data.GhostSettings
 import com.ghostcapture.app.service.GhostAccessibilityService
 import com.ghostcapture.app.service.GhostTileService
+import com.ghostcapture.app.service.OverlayRestartReceiver
 import com.ghostcapture.app.service.RecordingService
 import com.ghostcapture.app.util.CaptureMath
 import com.ghostcapture.app.util.DisplayCompat
@@ -89,6 +91,7 @@ class OverlayService : Service() {
     private var isLocatePulsing = false
     private var isOverlayAttached = false
     private var isRecordingStyleApplied = false
+    private var isUserExplicitStop = false
     private var lastDoubleTapElapsedMs = 0L
 
     private var dragStartRawX = 0f
@@ -133,17 +136,21 @@ class OverlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopOverlayAndSelf()
+            stopOverlayAndSelf(userExplicit = true)
             return START_NOT_STICKY
         }
 
         if (!Settings.canDrawOverlays(this)) {
             CaptureRuntimeState.postStatus("Overlay permission required to show Ghost Trigger.")
+            isUserExplicitStop = true
             stopSelf()
             return START_NOT_STICKY
         }
 
+        isUserExplicitStop = false
+        cancelScheduledRestart()
         startForegroundCompat()
+        persistOverlayDesiredState(true)
 
         if (!isOverlayAttached) {
             createAndAttachOverlay()
@@ -164,8 +171,9 @@ class OverlayService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Keep the Always-On Ghost Trigger alive when the user closes or swipes GhostCapture from Recents.
-        if (currentSettings.keepAlwaysOn && Settings.canDrawOverlays(this) && isOverlayAttached) {
+        if (!isUserExplicitStop && currentSettings.keepAlwaysOn && Settings.canDrawOverlays(this)) {
             runSafely { startForegroundCompat() }
+            scheduleOverlayRestart(delayMs = 600L)
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -575,7 +583,7 @@ class OverlayService : Service() {
 
         if (shouldDismiss) {
             CaptureRuntimeState.postStatus("Ghost Trigger dismissed.")
-            stopOverlayAndSelf()
+            stopOverlayAndSelf(userExplicit = true)
             return
         }
 
@@ -715,7 +723,50 @@ class OverlayService : Service() {
         }
     }
 
-    private fun stopOverlayAndSelf() {
+    private fun persistOverlayDesiredState(active: Boolean) {
+        val app = application as? GhostCaptureApp ?: return
+        serviceScope.launch {
+            runSafely { app.settingsRepository.setOverlayDesiredActive(active) }
+        }
+    }
+
+    private fun buildRestartPendingIntent(): PendingIntent {
+        val intent = Intent(applicationContext, OverlayRestartReceiver::class.java).apply {
+            action = OverlayRestartReceiver.ACTION_RESTART_OVERLAY
+        }
+        return PendingIntent.getBroadcast(
+            applicationContext,
+            RESTART_REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    private fun scheduleOverlayRestart(delayMs: Long) {
+        runSafely {
+            val am = getSystemService(AlarmManager::class.java) ?: return@runSafely
+            val triggerAt = SystemClock.elapsedRealtime() + delayMs
+            am.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                triggerAt,
+                buildRestartPendingIntent()
+            )
+        }
+    }
+
+    private fun cancelScheduledRestart() {
+        runSafely {
+            val am = getSystemService(AlarmManager::class.java) ?: return@runSafely
+            am.cancel(buildRestartPendingIntent())
+        }
+    }
+
+    private fun stopOverlayAndSelf(userExplicit: Boolean = false) {
+        if (userExplicit) {
+            isUserExplicitStop = true
+            cancelScheduledRestart()
+            persistOverlayDesiredState(false)
+        }
         mainHandler.removeCallbacks(locateFadeRunnable)
         mainHandler.removeCallbacks(screenshotWatchdogRunnable)
         mainHandler.removeCallbacks(recordingLaunchWatchdogRunnable)
@@ -733,6 +784,9 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        val shouldAutoRestart = !isUserExplicitStop &&
+            currentSettings.keepAlwaysOn &&
+            Settings.canDrawOverlays(this)
         mainHandler.removeCallbacks(locateFadeRunnable)
         mainHandler.removeCallbacks(screenshotWatchdogRunnable)
         mainHandler.removeCallbacks(recordingLaunchWatchdogRunnable)
@@ -745,6 +799,9 @@ class OverlayService : Service() {
         }
         CaptureRuntimeState.setOverlayActive(false)
         requestQuickSettingsTileSync()
+        if (shouldAutoRestart) {
+            scheduleOverlayRestart(delayMs = 800L)
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -759,6 +816,7 @@ class OverlayService : Service() {
 
     companion object {
         const val NOTIFICATION_ID = 2001
+        private const val RESTART_REQUEST_CODE = 2050
         private const val ALERT_A11Y_NOTIFICATION_ID = 2101
         private const val ALERT_RECORD_NOTIFICATION_ID = 2102
         const val ACTION_START = "com.ghostcapture.overlay.START"
