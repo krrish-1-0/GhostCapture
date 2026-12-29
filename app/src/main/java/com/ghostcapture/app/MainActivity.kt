@@ -11,8 +11,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Home
@@ -22,7 +25,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import kotlin.math.roundToInt
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -208,8 +214,8 @@ private fun GhostCaptureRoot(
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
+    var updateDownloadError by remember { mutableStateOf<String?>(null) }
     var readyUpdateApk by remember { mutableStateOf<java.io.File?>(null) }
-    var showUpdateReadyDialog by remember { mutableStateOf(false) }
     var pendingInstallFile by remember { mutableStateOf<java.io.File?>(null) }
 
     val permissions = remember(permissionRefreshTick, runtime.isAccessibilityConnected) {
@@ -248,9 +254,11 @@ private fun GhostCaptureRoot(
         val cached = readyUpdateApk?.takeIf { it.exists() } ?: AppUpdater.getCachedApk(context, info.versionName)
         if (cached != null) {
             readyUpdateApk = cached
+            updateDownloadError = null
             launchApkInstall(cached)
         } else if (downloadProgress == null) {
             scope.launch {
+                updateDownloadError = null
                 downloadProgress = 0f
                 AppUpdater.downloadApk(
                     context = context,
@@ -263,13 +271,14 @@ private fun GhostCaptureRoot(
                     launchApkInstall(apkFile)
                 }.onFailure { err ->
                     downloadProgress = null
+                    updateDownloadError = err.message ?: "Download failed"
                     CaptureRuntimeState.postStatus("Update download failed: ${err.message ?: "error"}")
                 }
             }
         }
     }
 
-    // Automatic in-app update check & background pre-download on app launch (reuses cached APK, zero browser)
+    // Forced automatic in-app update: checks on launch, auto-downloads (reusing cache), and auto-launches installer
     LaunchedEffect(Unit) {
         AppUpdater.checkForUpdate().onSuccess { info ->
             updateInfo = info
@@ -277,8 +286,9 @@ private fun GhostCaptureRoot(
                 val cached = AppUpdater.getCachedApk(context, info.versionName)
                 if (cached != null) {
                     readyUpdateApk = cached
-                    showUpdateReadyDialog = true
+                    launchApkInstall(cached)
                 } else {
+                    updateDownloadError = null
                     downloadProgress = 0f
                     AppUpdater.downloadApk(
                         context = context,
@@ -288,9 +298,10 @@ private fun GhostCaptureRoot(
                     ).onSuccess { apkFile ->
                         downloadProgress = null
                         readyUpdateApk = apkFile
-                        showUpdateReadyDialog = true
-                    }.onFailure {
+                        launchApkInstall(apkFile)
+                    }.onFailure { err ->
                         downloadProgress = null
+                        updateDownloadError = err.message ?: "Download failed"
                     }
                 }
             }
@@ -449,34 +460,54 @@ private fun GhostCaptureRoot(
         }
     }
 
-    if (showUpdateReadyDialog && updateInfo?.isNewerThanCurrent == true && readyUpdateApk != null) {
-        val readyInfo = updateInfo!!
-        val readyApk = readyUpdateApk!!
+    val forcedUpdate = updateInfo?.takeIf { it.isNewerThanCurrent }
+    if (forcedUpdate != null) {
+        val cachedApk = readyUpdateApk?.takeIf { it.exists() }
+            ?: AppUpdater.getCachedApk(context, forcedUpdate.versionName)
         AlertDialog(
-            onDismissRequest = { showUpdateReadyDialog = false },
-            title = { Text("Update v${readyInfo.versionName} Ready") },
+            onDismissRequest = {},
+            properties = DialogProperties(
+                dismissOnBackPress = false,
+                dismissOnClickOutside = false
+            ),
+            title = { Text("Updating GhostCapture to v${forcedUpdate.versionName}") },
             text = {
-                Text(
-                    if (readyInfo.releaseNotes.isNotBlank()) {
-                        "${readyInfo.releaseNotes}\n\nDownloaded inside the app and ready to install."
-                    } else {
-                        "GhostCapture v${readyInfo.versionName} is downloaded and ready to install."
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (forcedUpdate.releaseNotes.isNotBlank()) {
+                        Text(forcedUpdate.releaseNotes)
                     }
-                )
+                    when {
+                        downloadProgress != null -> {
+                            LinearProgressIndicator(
+                                progress = { (downloadProgress ?: 0f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text("Downloading update automatically… ${((downloadProgress ?: 0f) * 100).roundToInt()}%")
+                        }
+                        cachedApk != null -> {
+                            Text("Update downloaded inside the app. Tap Install Now to apply v${forcedUpdate.versionName}.")
+                        }
+                        updateDownloadError != null -> {
+                            Text("Download paused (${updateDownloadError}). Tap Retry to continue.")
+                        }
+                        else -> {
+                            Text("Preparing update v${forcedUpdate.versionName}…")
+                        }
+                    }
+                }
             },
             confirmButton = {
                 Button(
-                    onClick = {
-                        showUpdateReadyDialog = false
-                        launchApkInstall(readyApk)
-                    }
+                    enabled = downloadProgress == null,
+                    onClick = { handleInstallUpdate(forcedUpdate) }
                 ) {
-                    Text("Install Now")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showUpdateReadyDialog = false }) {
-                    Text("Later")
+                    Text(
+                        when {
+                            downloadProgress != null -> "Downloading…"
+                            cachedApk != null -> "Install Now"
+                            else -> "Retry Update"
+                        }
+                    )
                 }
             }
         )

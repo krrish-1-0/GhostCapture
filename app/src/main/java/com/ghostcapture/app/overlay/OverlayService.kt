@@ -44,6 +44,7 @@ import com.ghostcapture.app.service.GhostAccessibilityService
 import com.ghostcapture.app.service.GhostTileService
 import com.ghostcapture.app.service.OverlayRestartReceiver
 import com.ghostcapture.app.service.RecordingService
+import com.ghostcapture.app.update.AppUpdater
 import com.ghostcapture.app.util.CaptureMath
 import com.ghostcapture.app.util.DisplayCompat
 import com.ghostcapture.app.util.HapticsHelper
@@ -157,6 +158,7 @@ class OverlayService : Service() {
             observeStateFlows()
             runLocatePulse()
             requestQuickSettingsTileSync()
+            checkAndPreloadUpdateInBackground()
         } else if (intent?.action == ACTION_LOCATE) {
             runLocatePulse()
         }
@@ -525,6 +527,41 @@ class OverlayService : Service() {
         nm.notify(ALERT_RECORD_NOTIFICATION_ID, notif)
     }
 
+    private fun checkAndPreloadUpdateInBackground() {
+        serviceScope.launch(Dispatchers.IO) {
+            AppUpdater.checkForUpdate().onSuccess { info ->
+                if (!info.isNewerThanCurrent) return@onSuccess
+                AppUpdater.downloadApk(
+                    context = applicationContext,
+                    apkUrl = info.apkUrl,
+                    versionName = info.versionName,
+                    onProgress = {}
+                ).onSuccess {
+                    postUpdateReadyNotification(info.versionName)
+                }
+            }
+        }
+    }
+
+    private fun postUpdateReadyNotification(versionName: String) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val openPendingIntent = PendingIntent.getActivity(
+            this,
+            33,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = NotificationCompat.Builder(this, GhostCaptureApp.CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_ghost_notif)
+            .setContentTitle("GhostCapture v$versionName Ready")
+            .setContentText("Update pre-downloaded in background — tap to install now.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openPendingIntent)
+            .build()
+        nm.notify(ALERT_UPDATE_NOTIFICATION_ID, notif)
+    }
+
     private fun showToast(message: String) {
         mainHandler.post {
             runSafely {
@@ -824,6 +861,7 @@ class OverlayService : Service() {
         private const val RESTART_BACKUP_REQUEST_CODE = 2051
         private const val ALERT_A11Y_NOTIFICATION_ID = 2101
         private const val ALERT_RECORD_NOTIFICATION_ID = 2102
+        private const val ALERT_UPDATE_NOTIFICATION_ID = 2103
         const val ACTION_START = "com.ghostcapture.overlay.START"
         const val ACTION_STOP = "com.ghostcapture.overlay.STOP"
         const val ACTION_LOCATE = "com.ghostcapture.overlay.LOCATE"
