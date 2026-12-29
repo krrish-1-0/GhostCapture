@@ -173,7 +173,9 @@ class OverlayService : Service() {
         // Keep the Always-On Ghost Trigger alive when the user closes or swipes GhostCapture from Recents.
         if (!isUserExplicitStop && currentSettings.keepAlwaysOn && Settings.canDrawOverlays(this)) {
             runSafely { startForegroundCompat() }
-            scheduleOverlayRestart(delayMs = 600L)
+            runLocatePulse()
+            scheduleOverlayRestart(delayMs = 600L, requestCode = RESTART_REQUEST_CODE)
+            scheduleOverlayRestart(delayMs = 2500L, requestCode = RESTART_BACKUP_REQUEST_CODE)
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -730,26 +732,26 @@ class OverlayService : Service() {
         }
     }
 
-    private fun buildRestartPendingIntent(): PendingIntent {
+    private fun buildRestartPendingIntent(requestCode: Int): PendingIntent {
         val intent = Intent(applicationContext, OverlayRestartReceiver::class.java).apply {
             action = OverlayRestartReceiver.ACTION_RESTART_OVERLAY
         }
         return PendingIntent.getBroadcast(
             applicationContext,
-            RESTART_REQUEST_CODE,
+            requestCode,
             intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
     }
 
-    private fun scheduleOverlayRestart(delayMs: Long) {
+    private fun scheduleOverlayRestart(delayMs: Long, requestCode: Int = RESTART_REQUEST_CODE) {
         runSafely {
             val am = getSystemService(AlarmManager::class.java) ?: return@runSafely
             val triggerAt = SystemClock.elapsedRealtime() + delayMs
             am.setAndAllowWhileIdle(
                 AlarmManager.ELAPSED_REALTIME_WAKEUP,
                 triggerAt,
-                buildRestartPendingIntent()
+                buildRestartPendingIntent(requestCode)
             )
         }
     }
@@ -757,7 +759,8 @@ class OverlayService : Service() {
     private fun cancelScheduledRestart() {
         runSafely {
             val am = getSystemService(AlarmManager::class.java) ?: return@runSafely
-            am.cancel(buildRestartPendingIntent())
+            am.cancel(buildRestartPendingIntent(RESTART_REQUEST_CODE))
+            am.cancel(buildRestartPendingIntent(RESTART_BACKUP_REQUEST_CODE))
         }
     }
 
@@ -800,7 +803,8 @@ class OverlayService : Service() {
         CaptureRuntimeState.setOverlayActive(false)
         requestQuickSettingsTileSync()
         if (shouldAutoRestart) {
-            scheduleOverlayRestart(delayMs = 800L)
+            scheduleOverlayRestart(delayMs = 600L, requestCode = RESTART_REQUEST_CODE)
+            scheduleOverlayRestart(delayMs = 2500L, requestCode = RESTART_BACKUP_REQUEST_CODE)
         }
         serviceScope.cancel()
         super.onDestroy()
@@ -817,6 +821,7 @@ class OverlayService : Service() {
     companion object {
         const val NOTIFICATION_ID = 2001
         private const val RESTART_REQUEST_CODE = 2050
+        private const val RESTART_BACKUP_REQUEST_CODE = 2051
         private const val ALERT_A11Y_NOTIFICATION_ID = 2101
         private const val ALERT_RECORD_NOTIFICATION_ID = 2102
         const val ACTION_START = "com.ghostcapture.overlay.START"

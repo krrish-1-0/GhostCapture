@@ -18,8 +18,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -205,6 +208,8 @@ private fun GhostCaptureRoot(
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
+    var readyUpdateApk by remember { mutableStateOf<java.io.File?>(null) }
+    var showUpdateReadyDialog by remember { mutableStateOf(false) }
     var pendingInstallFile by remember { mutableStateOf<java.io.File?>(null) }
 
     val permissions = remember(permissionRefreshTick, runtime.isAccessibilityConnected) {
@@ -231,34 +236,63 @@ private fun GhostCaptureRoot(
         }
     }
 
-    // Automatic update check on app launch
-    LaunchedEffect(Unit) {
-        AppUpdater.checkForUpdate().onSuccess { info ->
-            updateInfo = info
-            if (info.isNewerThanCurrent) {
-                CaptureRuntimeState.postStatus("Update v${info.versionName} ready — tap Update Now!")
-            }
+    val launchApkInstall: (java.io.File) -> Unit = { apkFile ->
+        val started = AppUpdater.installApk(context, apkFile)
+        if (!started) {
+            pendingInstallFile = apkFile
+            CaptureRuntimeState.postStatus("Allow \"Install unknown apps\" — install will resume automatically when you return.")
         }
     }
 
     val handleInstallUpdate: (UpdateInfo) -> Unit = { info ->
-        scope.launch {
-            downloadProgress = 0f
-            AppUpdater.downloadApk(
-                context = context,
-                apkUrl = info.apkUrl,
-                versionName = info.versionName,
-                onProgress = { p -> downloadProgress = p }
-            ).onSuccess { apkFile ->
-                downloadProgress = null
-                val started = AppUpdater.installApk(context, apkFile)
-                if (!started) {
-                    pendingInstallFile = apkFile
-                    CaptureRuntimeState.postStatus("Allow \"Install unknown apps\" — install will resume automatically when you return.")
+        val cached = readyUpdateApk?.takeIf { it.exists() } ?: AppUpdater.getCachedApk(context, info.versionName)
+        if (cached != null) {
+            readyUpdateApk = cached
+            launchApkInstall(cached)
+        } else if (downloadProgress == null) {
+            scope.launch {
+                downloadProgress = 0f
+                AppUpdater.downloadApk(
+                    context = context,
+                    apkUrl = info.apkUrl,
+                    versionName = info.versionName,
+                    onProgress = { p -> downloadProgress = p }
+                ).onSuccess { apkFile ->
+                    downloadProgress = null
+                    readyUpdateApk = apkFile
+                    launchApkInstall(apkFile)
+                }.onFailure { err ->
+                    downloadProgress = null
+                    CaptureRuntimeState.postStatus("Update download failed: ${err.message ?: "error"}")
                 }
-            }.onFailure { err ->
-                downloadProgress = null
-                CaptureRuntimeState.postStatus("Download failed: ${err.message ?: "error"}")
+            }
+        }
+    }
+
+    // Automatic in-app update check & background pre-download on app launch (reuses cached APK, zero browser)
+    LaunchedEffect(Unit) {
+        AppUpdater.checkForUpdate().onSuccess { info ->
+            updateInfo = info
+            if (info.isNewerThanCurrent) {
+                val cached = AppUpdater.getCachedApk(context, info.versionName)
+                if (cached != null) {
+                    readyUpdateApk = cached
+                    showUpdateReadyDialog = true
+                } else {
+                    downloadProgress = 0f
+                    AppUpdater.downloadApk(
+                        context = context,
+                        apkUrl = info.apkUrl,
+                        versionName = info.versionName,
+                        onProgress = { p -> downloadProgress = p }
+                    ).onSuccess { apkFile ->
+                        downloadProgress = null
+                        readyUpdateApk = apkFile
+                        showUpdateReadyDialog = true
+                    }.onFailure {
+                        downloadProgress = null
+                    }
+                }
             }
         }
     }
@@ -413,6 +447,39 @@ private fun GhostCaptureRoot(
                 )
             }
         }
+    }
+
+    if (showUpdateReadyDialog && updateInfo?.isNewerThanCurrent == true && readyUpdateApk != null) {
+        val readyInfo = updateInfo!!
+        val readyApk = readyUpdateApk!!
+        AlertDialog(
+            onDismissRequest = { showUpdateReadyDialog = false },
+            title = { Text("Update v${readyInfo.versionName} Ready") },
+            text = {
+                Text(
+                    if (readyInfo.releaseNotes.isNotBlank()) {
+                        "${readyInfo.releaseNotes}\n\nDownloaded inside the app and ready to install."
+                    } else {
+                        "GhostCapture v${readyInfo.versionName} is downloaded and ready to install."
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUpdateReadyDialog = false
+                        launchApkInstall(readyApk)
+                    }
+                ) {
+                    Text("Install Now")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUpdateReadyDialog = false }) {
+                    Text("Later")
+                }
+            }
+        )
     }
 
     if (showA11yDisclosure) {

@@ -28,21 +28,59 @@ object AppUpdater {
 
     private const val REPO_BASE_URL = "https://github.com/krrish-1-0/GhostCapture"
     private const val MANIFEST_PATH = "/raw/main/updates/version.json"
+    private const val MIN_VALID_APK_BYTES = 1_000_000L
+
+    private fun openFollowingRedirects(
+        startUrl: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        acceptHeader: String? = null
+    ): HttpURLConnection {
+        var currentUrl = startUrl
+        repeat(6) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                instanceFollowRedirects = false
+                useCaches = false
+                requestMethod = "GET"
+                if (acceptHeader != null) {
+                    setRequestProperty("Accept", acceptHeader)
+                }
+                setRequestProperty("Cache-Control", "no-cache")
+                setRequestProperty("User-Agent", "GhostCapture/${BuildConfig.VERSION_NAME}")
+            }
+            val code = conn.responseCode
+            if (code in setOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) {
+                    throw IllegalStateException("Redirect missing Location header (HTTP $code)")
+                }
+                currentUrl = URL(URL(currentUrl), location).toString()
+            } else {
+                return conn
+            }
+        }
+        throw IllegalStateException("Too many redirects while contacting update server.")
+    }
+
+    fun getCachedApk(context: Context, versionName: String): File? {
+        val updatesDir = File(context.cacheDir, "updates")
+        val apkFile = File(updatesDir, "GhostCapture-$versionName.apk")
+        return if (apkFile.exists() && apkFile.length() >= MIN_VALID_APK_BYTES) apkFile else null
+    }
 
     suspend fun checkForUpdate(): Result<UpdateInfo> = withContext(Dispatchers.IO) {
         runCatching {
             val cacheBuster = System.currentTimeMillis()
             val url = "$REPO_BASE_URL$MANIFEST_PATH?_t=$cacheBuster"
-            val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                instanceFollowRedirects = true
-                useCaches = false
-                requestMethod = "GET"
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("Cache-Control", "no-cache")
-                setRequestProperty("User-Agent", "GhostCapture/${BuildConfig.VERSION_NAME}")
-            }
+            val connection = openFollowingRedirects(
+                startUrl = url,
+                connectTimeoutMs = 10_000,
+                readTimeoutMs = 10_000,
+                acceptHeader = "application/json"
+            )
             try {
                 if (connection.responseCode !in 200..299) {
                     throw IllegalStateException("Update server returned HTTP ${connection.responseCode}")
@@ -71,21 +109,24 @@ object AppUpdater {
         onProgress: (Float) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
+            // Reuse already-downloaded APK instead of re-downloading
+            getCachedApk(context, versionName)?.let { cached ->
+                onProgress(1f)
+                return@runCatching cached
+            }
+
             require(apkUrl.startsWith(REPO_BASE_URL)) { "Invalid APK download URL" }
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            // Clean up any stale APKs or temp files from previous updates
             updatesDir.listFiles()?.forEach { it.delete() }
 
             val tmpFile = File(updatesDir, "GhostCapture-$versionName.apk.tmp")
             val outFile = File(updatesDir, "GhostCapture-$versionName.apk")
 
-            val connection = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 45_000
-                instanceFollowRedirects = true
-                useCaches = false
-                setRequestProperty("User-Agent", "GhostCapture/${BuildConfig.VERSION_NAME}")
-            }
+            val connection = openFollowingRedirects(
+                startUrl = apkUrl,
+                connectTimeoutMs = 15_000,
+                readTimeoutMs = 45_000
+            )
             try {
                 if (connection.responseCode !in 200..299) {
                     throw IllegalStateException("Download failed with HTTP ${connection.responseCode}")
@@ -111,9 +152,9 @@ object AppUpdater {
                 connection.disconnect()
             }
 
-            if (!tmpFile.exists() || tmpFile.length() <= 0L) {
+            if (!tmpFile.exists() || tmpFile.length() < MIN_VALID_APK_BYTES) {
                 tmpFile.delete()
-                throw IllegalStateException("Downloaded APK file is empty.")
+                throw IllegalStateException("Downloaded APK file is incomplete or corrupt.")
             }
             if (!tmpFile.renameTo(outFile)) {
                 tmpFile.copyTo(outFile, overwrite = true)
