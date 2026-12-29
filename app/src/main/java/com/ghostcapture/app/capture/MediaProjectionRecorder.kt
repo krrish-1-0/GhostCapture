@@ -1,6 +1,5 @@
-﻿package com.ghostcapture.app.capture
+package com.ghostcapture.app.capture
 
-import com.ghostcapture.app.util.runSafely
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
@@ -27,21 +26,23 @@ import androidx.core.content.ContextCompat
 import com.ghostcapture.app.data.GhostSettings
 import com.ghostcapture.app.data.MediaRepository
 import com.ghostcapture.app.data.PendingRecordingTarget
+import com.ghostcapture.app.data.RecordingResolution
 import com.ghostcapture.app.util.CaptureMath
 import com.ghostcapture.app.util.DisplayCompat
+import com.ghostcapture.app.util.runSafely
 import java.nio.ByteBuffer
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Native H.264 + AAC MediaCodec + AudioPlaybackCapture + MediaMuxer recording engine.
  *
- * Key Android 14â€“16 safeguards:
+ * Key Android 10–16 safeguards:
  * 1. Registers [MediaProjection.Callback] BEFORE calling createVirtualDisplay() (mandatory on API 34+).
- * 2. Implements onStop(), onCapturedContentResize(), and onCapturedContentVisibilityChanged()
- *    to safely handle screen lock, Android 15 QPR1+ status chip stop, and orientation/visibility changes.
- * 3. Uses Scoped Storage [MediaStore] file descriptor for crash-safe MP4 writing.
+ * 2. Rebases both video (Surface/CLOCK_MONOTONIC) and audio (AudioRecord) timestamps onto a unified
+ *    zero-based monotonic timeline so MP4 duration and A/V sync are always valid.
+ * 3. Drains both encoders cleanly until BUFFER_FLAG_END_OF_STREAM (with safety timeout) before stopping MediaMuxer.
+ * 4. Falls back to safe 720p @ 30fps / 6 Mbps if a device's hardware H.264 encoder rejects higher settings.
  */
 class MediaProjectionRecorder(
     private val context: Context,
@@ -71,7 +72,9 @@ class MediaProjectionRecorder(
     private var audioReadThread: Thread? = null
     private var audioDrainThread: Thread? = null
 
+    private var firstVideoPtsUs = -1L
     private var lastVideoPtsUs = -1L
+    private var firstAudioPtsUs = -1L
     private var lastAudioPtsUs = -1L
     private var startTimeNs = 0L
     private var currentDensityDpi = 0
@@ -114,13 +117,6 @@ class MediaProjectionRecorder(
         return try {
             val (rawW, rawH, densityDpi) = readDisplaySpec(context)
             currentDensityDpi = densityDpi
-            val (width, height) = CaptureMath.computeRecordingSize(
-                rawW,
-                rawH,
-                settings.recordingResolution
-            )
-            val fps = settings.recordingFps.coerceIn(24, 60)
-            val bitrate = settings.videoBitrateMbps.coerceIn(2, 24) * 1_000_000
 
             val target = MediaRepository.createPendingRecording(context)
                 ?: throw IllegalStateException("Failed to create MediaStore MP4 entry")
@@ -135,24 +131,8 @@ class MediaProjectionRecorder(
                 MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
             )
 
-            // 3. Configure H.264 Video Encoder
-            val videoFormat = MediaFormat.createVideoFormat(
-                MediaFormat.MIMETYPE_VIDEO_AVC,
-                width,
-                height
-            ).apply {
-                setInteger(
-                    MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                )
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            }
-            val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            vCodec.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val surface = vCodec.createInputSurface()
-            vCodec.start()
+            // 3. Configure H.264 Video Encoder (with safe 720p@30fps fallback for strict hardware codecs)
+            val (width, height, vCodec, surface) = configureVideoEncoderWithFallback(rawW, rawH)
             videoEncoder = vCodec
             videoSurface = surface
 
@@ -184,6 +164,65 @@ class MediaProjectionRecorder(
         } catch (e: Exception) {
             stopAndFinalize()
             Result.failure(e)
+        }
+    }
+
+    private data class ConfiguredVideoEncoder(
+        val width: Int,
+        val height: Int,
+        val codec: MediaCodec,
+        val surface: Surface
+    )
+
+    private fun configureVideoEncoderWithFallback(rawW: Int, rawH: Int): ConfiguredVideoEncoder {
+        val (primaryW, primaryH) = CaptureMath.computeRecordingSize(
+            rawW,
+            rawH,
+            settings.recordingResolution
+        )
+        val primaryFps = settings.recordingFps.coerceIn(24, 60)
+        val primaryBitrate = settings.videoBitrateMbps.coerceIn(2, 24) * 1_000_000
+
+        return try {
+            createAndStartVideoEncoder(primaryW, primaryH, primaryFps, primaryBitrate)
+        } catch (_: Exception) {
+            val (fallbackW, fallbackH) = CaptureMath.computeRecordingSize(
+                rawW,
+                rawH,
+                RecordingResolution.P720
+            )
+            createAndStartVideoEncoder(fallbackW, fallbackH, 30, 6_000_000)
+        }
+    }
+
+    private fun createAndStartVideoEncoder(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrate: Int
+    ): ConfiguredVideoEncoder {
+        val videoFormat = MediaFormat.createVideoFormat(
+            MediaFormat.MIMETYPE_VIDEO_AVC,
+            width,
+            height
+        ).apply {
+            setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            )
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        }
+        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        try {
+            codec.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = codec.createInputSurface()
+            codec.start()
+            return ConfiguredVideoEncoder(width, height, codec, surface)
+        } catch (e: Exception) {
+            runSafely { codec.release() }
+            throw e
         }
     }
 
@@ -260,8 +299,17 @@ class MediaProjectionRecorder(
         val codec = videoEncoder ?: return
         val bufferInfo = MediaCodec.BufferInfo()
         val formatWaitDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1200)
+        var eosWaitDeadlineNs = Long.MAX_VALUE
 
-        while (isRunning.get() || !isStopping.get()) {
+        while (true) {
+            if (!isRunning.get()) {
+                if (eosWaitDeadlineNs == Long.MAX_VALUE) {
+                    eosWaitDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2000)
+                } else if (System.nanoTime() > eosWaitDeadlineNs) {
+                    break
+                }
+            }
+
             val outIndex = try {
                 codec.dequeueOutputBuffer(bufferInfo, 15_000L)
             } catch (_: Exception) {
@@ -286,7 +334,7 @@ class MediaProjectionRecorder(
                                 // If audio hasn't emitted its format after 1.2s (e.g., opt-out app),
                                 // start muxer with video track so recording never stalls.
                                 if (!muxerStarted && videoTrackIndex != -1 &&
-                                    System.nanoTime() > formatWaitDeadlineNs
+                                    (System.nanoTime() > formatWaitDeadlineNs || !isRunning.get())
                                 ) {
                                     audioEnabled = false
                                     tryStartMuxerLocked(forceVideoOnly = true)
@@ -294,7 +342,14 @@ class MediaProjectionRecorder(
                                 if (muxerStarted && videoTrackIndex != -1) {
                                     encodedData.position(bufferInfo.offset)
                                     encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                                    val pts = ensureMonotonicPts(bufferInfo.presentationTimeUs, lastVideoPtsUs)
+                                    if (firstVideoPtsUs < 0L) {
+                                        firstVideoPtsUs = bufferInfo.presentationTimeUs
+                                    }
+                                    val pts = CaptureMath.rebaseMonotonicPtsUs(
+                                        rawPtsUs = bufferInfo.presentationTimeUs,
+                                        basePtsUs = firstVideoPtsUs,
+                                        lastPtsUs = lastVideoPtsUs
+                                    )
                                     lastVideoPtsUs = pts
                                     bufferInfo.presentationTimeUs = pts
                                     runSafely {
@@ -311,7 +366,7 @@ class MediaProjectionRecorder(
                     }
                 }
                 outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    if (!isRunning.get()) break
+                    // Continue waiting for EOS until eosWaitDeadlineNs when stopping
                 }
             }
         }
@@ -347,7 +402,7 @@ class MediaProjectionRecorder(
             }
         }
 
-        // Signal End-Of-Stream to AAC encoder
+        // Signal End-Of-Stream to AAC encoder so drainAudioLoop finishes cleanly
         runSafely {
             val eosIndex = codec.dequeueInputBuffer(15_000L)
             if (eosIndex >= 0) {
@@ -366,8 +421,17 @@ class MediaProjectionRecorder(
     private fun drainAudioLoop() {
         val codec = audioEncoder ?: return
         val bufferInfo = MediaCodec.BufferInfo()
+        var eosWaitDeadlineNs = Long.MAX_VALUE
 
-        while (isRunning.get() || !isStopping.get()) {
+        while (true) {
+            if (!isRunning.get()) {
+                if (eosWaitDeadlineNs == Long.MAX_VALUE) {
+                    eosWaitDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1500)
+                } else if (System.nanoTime() > eosWaitDeadlineNs) {
+                    break
+                }
+            }
+
             val outIndex = try {
                 codec.dequeueOutputBuffer(bufferInfo, 15_000L)
             } catch (_: Exception) {
@@ -392,7 +456,14 @@ class MediaProjectionRecorder(
                                 if (muxerStarted && audioTrackIndex != -1) {
                                     encodedData.position(bufferInfo.offset)
                                     encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                                    val pts = ensureMonotonicPts(bufferInfo.presentationTimeUs, lastAudioPtsUs)
+                                    if (firstAudioPtsUs < 0L) {
+                                        firstAudioPtsUs = bufferInfo.presentationTimeUs
+                                    }
+                                    val pts = CaptureMath.rebaseMonotonicPtsUs(
+                                        rawPtsUs = bufferInfo.presentationTimeUs,
+                                        basePtsUs = firstAudioPtsUs,
+                                        lastPtsUs = lastAudioPtsUs
+                                    )
                                     lastAudioPtsUs = pts
                                     bufferInfo.presentationTimeUs = pts
                                     runSafely {
@@ -408,7 +479,7 @@ class MediaProjectionRecorder(
                     }
                 }
                 outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    if (!isRunning.get()) break
+                    // Continue waiting for EOS until eosWaitDeadlineNs when stopping
                 }
             }
         }
@@ -426,23 +497,19 @@ class MediaProjectionRecorder(
         }
     }
 
-    private fun ensureMonotonicPts(candidateUs: Long, lastUs: Long): Long {
-        val safe = candidateUs.coerceAtLeast(0L)
-        return if (lastUs >= 0L && safe <= lastUs) lastUs + 1L else safe
-    }
-
     fun stopAndFinalize(): Pair<Boolean, String> {
         if (!isStopping.compareAndSet(false, true)) {
             return false to "Recording already finalizing."
         }
         isRunning.set(false)
 
+        // Signal EOS to encoders BEFORE joining drain threads so final frames flush into MP4
         runSafely { videoEncoder?.signalEndOfInputStream() }
         runSafely { audioRecord?.stop() }
 
-        runSafely { videoThread?.join(1500) }
-        runSafely { audioReadThread?.join(1000) }
-        runSafely { audioDrainThread?.join(1000) }
+        runSafely { videoThread?.join(2500) }
+        runSafely { audioReadThread?.join(1500) }
+        runSafely { audioDrainThread?.join(1500) }
 
         runSafely { virtualDisplay?.release() }
         virtualDisplay = null
@@ -486,8 +553,9 @@ class MediaProjectionRecorder(
         pendingTarget = null
         runSafely { target?.pfd?.close() }
 
-        return if (target != null && savedOk) {
-            MediaRepository.finalizeRecording(context, target.uri)
+        val durationMs = if (lastVideoPtsUs > 0L) lastVideoPtsUs / 1000L else 0L
+
+        return if (target != null && savedOk && MediaRepository.finalizeRecording(context, target.uri, durationMs)) {
             true to "Recording saved to Movies/Recordings/${target.displayName}"
         } else {
             if (target != null) {
@@ -504,7 +572,7 @@ class MediaProjectionRecorder(
         }
 
         /**
-         * MediaProjection + ImageReader single-frame fallback when AccessibilityService is disabled.
+         * MediaProjection + ImageReader single-frame capture utility (kept safe with timeout & bounds checks).
          */
         fun captureSingleFrameScreenshot(
             context: Context,
@@ -515,7 +583,6 @@ class MediaProjectionRecorder(
             val handlerThread = HandlerThread("GhostFallbackShot").apply { start() }
             val handler = Handler(handlerThread.looper)
             val captured = AtomicBoolean(false)
-            val doneLatch = CountDownLatch(1)
 
             val imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
             var vDisplay: VirtualDisplay? = null
@@ -525,7 +592,6 @@ class MediaProjectionRecorder(
                 runSafely { imageReader.close() }
                 runSafely { mediaProjection.stop() }
                 runSafely { handlerThread.quitSafely() }
-                doneLatch.countDown()
             }
 
             val callback = object : MediaProjection.Callback() {
@@ -537,6 +603,15 @@ class MediaProjectionRecorder(
                 }
             }
 
+            // Safety timeout in case GPU never delivers a frame on a static screen
+            handler.postDelayed({
+                if (captured.compareAndSet(false, true)) {
+                    runSafely { mediaProjection.unregisterCallback(callback) }
+                    cleanup()
+                    onDone(false, "Screenshot timed out waiting for screen frame.")
+                }
+            }, 5000L)
+
             // Mandatory on Android 14+ before createVirtualDisplay()
             mediaProjection.registerCallback(callback, handler)
 
@@ -544,6 +619,7 @@ class MediaProjectionRecorder(
                 if (!captured.compareAndSet(false, true)) return@setOnImageAvailableListener
                 val image = runCatching { reader.acquireLatestImage() }.getOrNull()
                 if (image == null) {
+                    runSafely { mediaProjection.unregisterCallback(callback) }
                     cleanup()
                     onDone(false, "No frame available.")
                     return@setOnImageAvailableListener
@@ -551,26 +627,28 @@ class MediaProjectionRecorder(
                 var rawBitmap: Bitmap? = null
                 var croppedBitmap: Bitmap? = null
                 try {
+                    val imgW = image.width.coerceAtLeast(1)
+                    val imgH = image.height.coerceAtLeast(1)
                     val plane = image.planes[0]
                     val buffer: ByteBuffer = plane.buffer
-                    val pixelStride = plane.pixelStride
+                    val pixelStride = plane.pixelStride.coerceAtLeast(1)
                     val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * width
+                    val rowPadding = (rowStride - pixelStride * imgW).coerceAtLeast(0)
                     rawBitmap = Bitmap.createBitmap(
-                        width + rowPadding / pixelStride,
-                        height,
+                        imgW + rowPadding / pixelStride,
+                        imgH,
                         Bitmap.Config.ARGB_8888
                     )
                     rawBitmap.copyPixelsFromBuffer(buffer)
-                    croppedBitmap = Bitmap.createBitmap(rawBitmap, 0, 0, width, height)
+                    croppedBitmap = Bitmap.createBitmap(rawBitmap, 0, 0, imgW, imgH)
                     val uri = MediaRepository.saveScreenshotBitmap(context, croppedBitmap)
                     if (uri != null) {
                         onDone(true, "Screenshot saved to Pictures/Screenshots")
                     } else {
-                        onDone(false, "Could not write screenshot to MediaStore.")
+                        onDone(false, "Could not write screenshot to Gallery.")
                     }
                 } catch (e: Exception) {
-                    onDone(false, "Fallback screenshot failed: ${e.message ?: "unknown"}")
+                    onDone(false, "Screenshot failed: ${e.message ?: "unknown"}")
                 } finally {
                     croppedBitmap?.recycle()
                     rawBitmap?.recycle()

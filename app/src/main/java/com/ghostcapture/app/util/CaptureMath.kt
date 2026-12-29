@@ -11,7 +11,7 @@ import kotlin.math.roundToInt
 object CaptureMath {
 
     /**
-     * Rounds a video dimension down to the nearest multiple of 16 (or at least 2)
+     * Rounds a video dimension down to the nearest multiple of 16 (at least 16)
      * for maximum compatibility across hardware H.264 MediaCodec implementations.
      */
     fun alignCodecDimension(value: Int): Int {
@@ -39,6 +39,19 @@ object CaptureMath {
         val targetW = alignCodecDimension((displayWidth * scale).roundToInt())
         val targetH = alignCodecDimension((displayHeight * scale).roundToInt())
         return targetW to targetH
+    }
+
+    /**
+     * Normalizes a raw presentation timestamp onto a zero-based monotonic timeline so video
+     * (Surface/CLOCK_MONOTONIC) and audio (AudioRecord) tracks align cleanly inside MediaMuxer.
+     */
+    fun rebaseMonotonicPtsUs(rawPtsUs: Long, basePtsUs: Long, lastPtsUs: Long): Long {
+        val rebased = (rawPtsUs - basePtsUs).coerceAtLeast(0L)
+        return if (lastPtsUs >= 0L && rebased <= lastPtsUs) {
+            lastPtsUs + 1L
+        } else {
+            rebased
+        }
     }
 
     /**

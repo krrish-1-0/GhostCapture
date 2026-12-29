@@ -1,6 +1,5 @@
-﻿package com.ghostcapture.app.data
+package com.ghostcapture.app.data
 
-import com.ghostcapture.app.util.runSafely
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -10,6 +9,7 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import com.ghostcapture.app.util.CaptureMath
+import com.ghostcapture.app.util.runSafely
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -38,7 +38,8 @@ object MediaRepository {
     const val FILE_PREFIX = "GhostCapture_"
 
     fun saveScreenshotBitmap(context: Context, bitmap: Bitmap): Uri? {
-        val displayName = CaptureMath.buildScreenshotFileName()
+        val nowMs = System.currentTimeMillis()
+        val displayName = CaptureMath.buildScreenshotFileName(nowMs)
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
@@ -46,6 +47,9 @@ object MediaRepository {
                 MediaStore.Images.Media.RELATIVE_PATH,
                 "${Environment.DIRECTORY_PICTURES}/Screenshots"
             )
+            put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
+            put(MediaStore.Images.Media.WIDTH, bitmap.width)
+            put(MediaStore.Images.Media.HEIGHT, bitmap.height)
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
 
@@ -58,6 +62,7 @@ object MediaRepository {
                 if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
                     throw IllegalStateException("Bitmap PNG compression returned false")
                 }
+                out.flush()
             } ?: throw IllegalStateException("Failed to open output stream for screenshot")
 
             val publishValues = ContentValues().apply {
@@ -73,7 +78,8 @@ object MediaRepository {
     }
 
     fun createPendingRecording(context: Context): PendingRecordingTarget? {
-        val displayName = CaptureMath.buildRecordingFileName()
+        val nowMs = System.currentTimeMillis()
+        val displayName = CaptureMath.buildRecordingFileName(nowMs)
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -81,6 +87,7 @@ object MediaRepository {
                 MediaStore.Video.Media.RELATIVE_PATH,
                 "${Environment.DIRECTORY_MOVIES}/Recordings"
             )
+            put(MediaStore.Video.Media.DATE_TAKEN, nowMs)
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
 
@@ -97,14 +104,29 @@ object MediaRepository {
         return PendingRecordingTarget(uri = uri, pfd = pfd, displayName = displayName)
     }
 
-    fun finalizeRecording(context: Context, uri: Uri) {
+    fun finalizeRecording(context: Context, uri: Uri, durationMs: Long = 0L): Boolean {
+        val resolver = context.contentResolver
+        val fileSize = runCatching {
+            resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+        }.getOrDefault(0L)
+
+        if (fileSize <= 0L) {
+            discardRecording(context, uri)
+            return false
+        }
+
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.IS_PENDING, 0)
+            put(MediaStore.Video.Media.SIZE, fileSize)
+            if (durationMs > 0L) {
+                put(MediaStore.Video.Media.DURATION, durationMs)
+            }
         }
         runSafely {
-            context.contentResolver.update(uri, values, null, null)
+            resolver.update(uri, values, null, null)
         }
         CaptureRuntimeState.notifyMediaChanged()
+        return true
     }
 
     fun discardRecording(context: Context, uri: Uri) {

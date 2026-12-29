@@ -1,4 +1,4 @@
-﻿package com.ghostcapture.app.util
+package com.ghostcapture.app.util
 
 import android.content.Context
 import android.os.Build

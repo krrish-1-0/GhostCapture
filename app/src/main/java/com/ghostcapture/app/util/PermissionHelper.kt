@@ -38,10 +38,15 @@ object PermissionHelper {
     }
 
     /**
-     * Checks both live service binding and Android Secure Settings so the UI accurately reflects
-     * Accessibility Service status even immediately after process startup.
+     * True only when [GhostAccessibilityService] is actively bound and ready to capture screenshots.
      */
-    fun isAccessibilityServiceEnabled(context: Context): Boolean {
+    fun isAccessibilityServiceConnected(): Boolean = GhostAccessibilityService.isConnected
+
+    /**
+     * True when the service is toggled on in Android Accessibility Settings (even if the OS has
+     * temporarily unbound it after a task swipe or OEM battery kill).
+     */
+    fun isAccessibilityServiceEnabledInSettings(context: Context): Boolean {
         if (GhostAccessibilityService.isConnected) return true
         val expected = ComponentName(context, GhostAccessibilityService::class.java).flattenToString()
         val enabledServices = Settings.Secure.getString(

@@ -3,12 +3,20 @@ package com.ghostcapture.app
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import coil3.ImageLoader
+import coil3.video.VideoFrameDecoder
 import com.ghostcapture.app.data.SettingsRepository
 
 class GhostCaptureApp : Application() {
 
     lateinit var settingsRepository: SettingsRepository
         private set
+
+    val imageLoader: ImageLoader by lazy {
+        ImageLoader.Builder(applicationContext)
+            .components { add(VideoFrameDecoder.Factory()) }
+            .build()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -40,9 +48,9 @@ class GhostCaptureApp : Application() {
         val alertsChannel = NotificationChannel(
             CHANNEL_ALERTS,
             "Capture Alerts",
-            NotificationManager.IMPORTANCE_LOW
+            NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Instant confirmation for saved screenshots and recordings."
+            description = "Important capture prompts and quick actions."
             setShowBadge(false)
         }
 

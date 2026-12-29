@@ -15,15 +15,18 @@ import com.ghostcapture.app.service.RecordingService
 
 /**
  * Translucent trampoline Activity that requests a fresh single-use MediaProjection token
- * (mandatory on Android 14+) and immediately forwards the result to [RecordingService].
+ * (mandatory on Android 14+ for each new screen-recording session) and forwards the result
+ * to [RecordingService]. Never used for single-tap screenshots.
  */
 class ProjectionConsentActivity : ComponentActivity() {
 
     private var mode: String = MODE_RECORD
+    private var consentLaunched = false
 
     private val consentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        consentLaunched = false
         CaptureRuntimeState.setConsentDialogActive(false)
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
@@ -39,14 +42,25 @@ class ProjectionConsentActivity : ComponentActivity() {
             }
             ContextCompat.startForegroundService(this, serviceIntent)
         } else {
-            CaptureRuntimeState.postStatus("Screen capture consent cancelled.")
+            CaptureRuntimeState.postStatus("Screen recording permission cancelled.")
         }
         finish()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_RECORD
+        handleConsentIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleConsentIntent(intent)
+    }
+
+    private fun handleConsentIntent(intent: Intent?) {
+        if (consentLaunched) return
+        mode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_RECORD
 
         // Guard against duplicate recording launch
         if (mode == MODE_RECORD && CaptureRuntimeState.state.value.isRecording) {
@@ -76,10 +90,12 @@ class ProjectionConsentActivity : ComponentActivity() {
         }
 
         // Hide floating overlay while system consent dialog is visible to prevent Untrusted Touch blocks
+        consentLaunched = true
         CaptureRuntimeState.setConsentDialogActive(true)
         runCatching {
             consentLauncher.launch(captureIntent)
         }.onFailure { err ->
+            consentLaunched = false
             CaptureRuntimeState.setConsentDialogActive(false)
             CaptureRuntimeState.postStatus("Could not open screen capture prompt: ${err.message ?: "error"}")
             finish()
@@ -87,6 +103,7 @@ class ProjectionConsentActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        consentLaunched = false
         CaptureRuntimeState.setConsentDialogActive(false)
         super.onDestroy()
     }
@@ -96,21 +113,24 @@ class ProjectionConsentActivity : ComponentActivity() {
         const val MODE_RECORD = "mode_record"
         const val MODE_SCREENSHOT = "mode_screenshot"
 
-        fun launchForRecording(context: Context) {
-            if (CaptureRuntimeState.state.value.isRecording) return
-            val intent = Intent(context, ProjectionConsentActivity::class.java).apply {
+        fun createRecordingIntent(context: Context): Intent {
+            return Intent(context, ProjectionConsentActivity::class.java).apply {
                 putExtra(EXTRA_MODE, MODE_RECORD)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION
+                )
             }
-            context.startActivity(intent)
         }
 
-        fun launchForScreenshot(context: Context) {
-            val intent = Intent(context, ProjectionConsentActivity::class.java).apply {
-                putExtra(EXTRA_MODE, MODE_SCREENSHOT)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-            }
-            context.startActivity(intent)
+        fun launchForRecording(context: Context): Boolean {
+            if (CaptureRuntimeState.state.value.isRecording) return false
+            return runCatching {
+                context.startActivity(createRecordingIntent(context))
+                true
+            }.getOrDefault(false)
         }
     }
 }

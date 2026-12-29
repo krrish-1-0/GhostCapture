@@ -60,11 +60,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
-import coil3.video.VideoFrameDecoder
+import com.ghostcapture.app.GhostCaptureApp
 import com.ghostcapture.app.data.CapturedMediaItem
 import com.ghostcapture.app.data.CapturedMediaType
 import com.ghostcapture.app.data.MediaRepository
 import com.ghostcapture.app.util.CaptureMath
+import com.ghostcapture.app.util.runSafely
 import kotlinx.coroutines.launch
 
 private enum class GalleryFilter(val label: String) {
@@ -85,10 +86,9 @@ fun GalleryScreen(
     var filter by remember { mutableStateOf(GalleryFilter.ALL) }
     var selectedItem by remember { mutableStateOf<CapturedMediaItem?>(null) }
 
+    // Use the app-wide singleton ImageLoader to avoid leaking caches/threads across tab switches
     val imageLoader = remember(context) {
-        ImageLoader.Builder(context)
-            .components { add(VideoFrameDecoder.Factory()) }
-            .build()
+        (context.applicationContext as GhostCaptureApp).imageLoader
     }
 
     fun reload() {
@@ -392,5 +392,7 @@ private fun shareMedia(context: Context, item: CapturedMediaItem) {
         putExtra(Intent.EXTRA_STREAM, item.uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    context.startActivity(Intent.createChooser(intent, "Share ${item.displayName}"))
+    runSafely {
+        context.startActivity(Intent.createChooser(intent, "Share ${item.displayName}"))
+    }
 }

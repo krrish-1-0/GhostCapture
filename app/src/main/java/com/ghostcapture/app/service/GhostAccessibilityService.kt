@@ -10,7 +10,7 @@ import com.ghostcapture.app.data.MediaRepository
 import java.util.concurrent.Executors
 
 /**
- * Optional AccessibilityService providing zero-popup single-tap screenshots on Android 11+ (API 30+),
+ * AccessibilityService providing zero-popup single-tap screenshots on Android 11+ (API 30+),
  * with GLOBAL_ACTION_TAKE_SCREENSHOT fallback on Android 10 (API 29).
  *
  * Google Play Compliance:
@@ -45,70 +45,78 @@ class GhostAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         instance = null
         CaptureRuntimeState.setAccessibilityConnected(false)
-        captureExecutor.shutdown()
+        captureExecutor.shutdownNow()
         super.onDestroy()
     }
 
     fun captureScreenNow(onResult: (success: Boolean, message: String) -> Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                captureExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        val hardwareBuffer = screenshot.hardwareBuffer
-                        val colorSpace = screenshot.colorSpace
-                        var hardwareBitmap: Bitmap? = null
-                        var softwareBitmap: Bitmap? = null
-                        try {
-                            hardwareBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace)
-                            if (hardwareBitmap == null) {
-                                onResult(false, "Screenshot buffer unavailable.")
-                                return
+            if (captureExecutor.isShutdown) {
+                onResult(false, "Screenshot service is restarting. Please tap again.")
+                return
+            }
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    captureExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            val hardwareBuffer = screenshot.hardwareBuffer
+                            val colorSpace = screenshot.colorSpace
+                            var hardwareBitmap: Bitmap? = null
+                            var softwareBitmap: Bitmap? = null
+                            try {
+                                hardwareBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, colorSpace)
+                                if (hardwareBitmap == null) {
+                                    onResult(false, "Screenshot buffer unavailable.")
+                                    return
+                                }
+                                softwareBitmap = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                if (softwareBitmap == null) {
+                                    onResult(false, "Failed to decode screenshot bitmap.")
+                                    return
+                                }
+                                val savedUri = MediaRepository.saveScreenshotBitmap(
+                                    applicationContext,
+                                    softwareBitmap
+                                )
+                                if (savedUri != null) {
+                                    onResult(true, "Screenshot saved to Pictures/Screenshots")
+                                } else {
+                                    onResult(false, "Could not save screenshot to Gallery.")
+                                }
+                            } catch (e: Exception) {
+                                onResult(false, "Screenshot error: ${e.message ?: "unknown"}")
+                            } finally {
+                                softwareBitmap?.recycle()
+                                hardwareBitmap?.recycle()
+                                hardwareBuffer.close()
                             }
-                            softwareBitmap = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                            if (softwareBitmap == null) {
-                                onResult(false, "Failed to decode screenshot bitmap.")
-                                return
-                            }
-                            val savedUri = MediaRepository.saveScreenshotBitmap(
-                                applicationContext,
-                                softwareBitmap
-                            )
-                            if (savedUri != null) {
-                                onResult(true, "Screenshot saved to Pictures/Screenshots")
-                            } else {
-                                onResult(false, "Could not save screenshot to MediaStore.")
-                            }
-                        } catch (e: Exception) {
-                            onResult(false, "Screenshot error: ${e.message ?: "unknown"}")
-                        } finally {
-                            softwareBitmap?.recycle()
-                            hardwareBitmap?.recycle()
-                            hardwareBuffer.close()
                         }
-                    }
 
-                    override fun onFailure(errorCode: Int) {
-                        val msg = when (errorCode) {
-                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
-                                "Please wait a moment between screenshots (OS rate limit)."
-                            ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
-                                "Blocked by protected window (FLAG_SECURE)."
-                            ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
-                                "Accessibility screenshot permission not active."
-                            else ->
-                                "Screenshot failed (code $errorCode)."
+                        override fun onFailure(errorCode: Int) {
+                            val msg = when (errorCode) {
+                                ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
+                                    "Please wait a moment between screenshots (OS rate limit)."
+                                ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
+                                    "Blocked by protected window (FLAG_SECURE)."
+                                ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
+                                    "Accessibility screenshot permission not active."
+                                else ->
+                                    "Screenshot failed (code $errorCode)."
+                            }
+                            onResult(false, msg)
                         }
-                        onResult(false, msg)
                     }
-                }
-            )
+                )
+            } catch (e: Exception) {
+                onResult(false, "Screenshot failed: ${e.message ?: "service busy"}")
+            }
         } else {
             val ok = performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
             onResult(
                 ok,
-                if (ok) "System screenshot triggered." else "Could not trigger system screenshot."
+                if (ok) "Screenshot saved to Pictures/Screenshots" else "Could not trigger system screenshot."
             )
         }
     }

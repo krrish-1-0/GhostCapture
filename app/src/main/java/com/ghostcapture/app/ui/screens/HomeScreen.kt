@@ -55,7 +55,8 @@ data class PermissionSummary(
     val canDrawOverlays: Boolean,
     val hasNotifications: Boolean,
     val hasRecordAudio: Boolean,
-    val isAccessibilityEnabled: Boolean,
+    val isAccessibilityConnected: Boolean,
+    val isAccessibilityEnabledInSettings: Boolean,
     val isIgnoringBatteryOptimizations: Boolean
 )
 
@@ -89,16 +90,19 @@ fun HomeScreen(
             )
         }
 
-        if (!permissions.isAccessibilityEnabled) {
+        if (!permissions.isAccessibilityConnected) {
             item {
-                ZeroPopupBannerCard(onSetupAccessibility = onRequestAccessibility)
+                ZeroPopupBannerCard(
+                    isPausedByOs = permissions.isAccessibilityEnabledInSettings,
+                    onSetupAccessibility = onRequestAccessibility
+                )
             }
         }
 
         item {
             GestureGuideCard(
                 shakeToStop = settings.shakeToStop,
-                isAccessibilityEnabled = permissions.isAccessibilityEnabled
+                isAccessibilityConnected = permissions.isAccessibilityConnected
             )
         }
 
@@ -234,7 +238,10 @@ private fun HeroControlCard(
 }
 
 @Composable
-private fun ZeroPopupBannerCard(onSetupAccessibility: () -> Unit) {
+private fun ZeroPopupBannerCard(
+    isPausedByOs: Boolean,
+    onSetupAccessibility: () -> Unit
+) {
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
@@ -252,13 +259,21 @@ private fun ZeroPopupBannerCard(onSetupAccessibility: () -> Unit) {
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "Zero-Popup Instant Screenshots",
+                    text = if (isPausedByOs) {
+                        "Reconnect Instant Screenshot Service"
+                    } else {
+                        "Zero-Popup Instant Screenshots"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
             }
             Text(
-                text = "Turn on GhostCapture's Instant Screenshot service so single-tap screenshots capture immediately with zero \"Entire Screen\" popups. Double-tap video recording still uses Android 14+'s 1-tap \"Start now\" prompt (pre-selected to Entire Screen).",
+                text = if (isPausedByOs) {
+                    "Android paused GhostCapture's Instant Screenshot service in the background. Open Accessibility Settings and toggle GhostCapture off and on to reconnect 1-tap screenshots."
+                } else {
+                    "Turn on GhostCapture's Instant Screenshot service so single-tap screenshots capture immediately with zero \"Share your screen\" popups. Double-tap video recording uses Android 14+'s 1-tap \"Start now\" prompt (pre-selected to Entire Screen)."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onPrimaryContainer
             )
@@ -267,7 +282,7 @@ private fun ZeroPopupBannerCard(onSetupAccessibility: () -> Unit) {
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Enable Zero-Popup Screenshots")
+                Text(if (isPausedByOs) "Open Accessibility Settings" else "Enable Zero-Popup Screenshots")
             }
         }
     }
@@ -276,7 +291,7 @@ private fun ZeroPopupBannerCard(onSetupAccessibility: () -> Unit) {
 @Composable
 private fun GestureGuideCard(
     shakeToStop: Boolean,
-    isAccessibilityEnabled: Boolean
+    isAccessibilityConnected: Boolean
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -298,15 +313,15 @@ private fun GestureGuideCard(
             }
             GestureRow(
                 title = "Single Tap",
-                detail = if (isAccessibilityEnabled) {
-                    "Zero-popup PNG screenshot via Accessibility — auto-hides trigger for 2 frames with a single haptic buzz."
+                detail = if (isAccessibilityConnected) {
+                    "Zero-popup PNG screenshot — hides trigger for 2 frames, saves to Pictures/Screenshots, single haptic buzz."
                 } else {
-                    "Auto-hides trigger for 2 frames and captures PNG (enable Accessibility above for zero popups)."
+                    "Enable Instant Screenshot Service above for zero-popup 1-tap PNG screenshots."
                 }
             )
             GestureRow(
                 title = "Double Tap",
-                detail = "Starts/stops H.264 + internal audio recording (1-tap \"Start now\" pre-selected to Entire Screen on Android 14+, 0% trigger opacity while recording)."
+                detail = "Starts/stops H.264 + internal audio MP4 recording (red indicator shown while recording; 1-tap \"Start now\" on Android 14+)."
             )
             GestureRow(
                 title = "Long Press + Drag",
@@ -383,13 +398,16 @@ private fun PermissionsCard(
             PermissionRow(
                 icon = Icons.Outlined.AccessibilityNew,
                 title = "Instant Screenshot Service (Zero Popups)",
-                subtitle = if (permissions.isAccessibilityEnabled) {
-                    "Zero-popup single-tap screenshots active."
-                } else {
-                    "Eliminates \"Entire Screen\" popups for single-tap screenshots."
+                subtitle = when {
+                    permissions.isAccessibilityConnected ->
+                        "Connected — zero-popup single-tap screenshots active."
+                    permissions.isAccessibilityEnabledInSettings ->
+                        "Paused by Android — toggle off and on in Accessibility Settings to reconnect."
+                    else ->
+                        "Required for 1-tap screenshots without \"Share your screen\" popups."
                 },
-                granted = permissions.isAccessibilityEnabled,
-                actionLabel = "Setup",
+                granted = permissions.isAccessibilityConnected,
+                actionLabel = if (permissions.isAccessibilityEnabledInSettings) "Reconnect" else "Setup",
                 onClick = onRequestAccessibility
             )
 

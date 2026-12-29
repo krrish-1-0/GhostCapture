@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.ghostcapture.app.GhostCaptureApp
 import com.ghostcapture.app.MainActivity
@@ -29,11 +30,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Foreground Service (foregroundServiceType="mediaProjection") handling:
- * 1. Continuous H.264 + AAC internal-audio screen recording with crash-safe MP4 finalization.
- * 2. MediaProjection + ImageReader single-tap screenshot fallback when AccessibilityService is off.
+ * Continuous H.264 + AAC internal-audio screen recording with crash-safe MP4 finalization.
  */
 class RecordingService : Service() {
 
@@ -85,7 +86,9 @@ class RecordingService : Service() {
             }.getOrNull()
 
             if (projection == null) {
-                CaptureRuntimeState.postStatus("Could not initialize MediaProjection.")
+                val msg = "Could not initialize screen recorder."
+                CaptureRuntimeState.postStatus(msg)
+                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
                 stopForegroundAndSelf()
                 return@launch
             }
@@ -101,11 +104,14 @@ class RecordingService : Service() {
                 }
             )
 
-            val startResult = engine.start()
+            // Start MediaCodec / AudioRecord / MediaStore on IO thread so UI never stalls
+            val startResult = withContext(Dispatchers.IO) {
+                engine.start()
+            }
             if (startResult.isFailure) {
-                CaptureRuntimeState.postStatus(
-                    "Recording failed to start: ${startResult.exceptionOrNull()?.message ?: "unknown"}"
-                )
+                val msg = "Recording failed to start: ${startResult.exceptionOrNull()?.message ?: "unknown"}"
+                CaptureRuntimeState.postStatus(msg)
+                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
                 stopForegroundAndSelf()
                 return@launch
             }
@@ -113,6 +119,7 @@ class RecordingService : Service() {
             recorder = engine
             CaptureRuntimeState.setRecording(true, 0L)
             CaptureRuntimeState.postStatus("Recording started.")
+            Toast.makeText(applicationContext, "Recording started", Toast.LENGTH_SHORT).show()
             if (settings.hapticFeedback) {
                 HapticsHelper.doublePulse(applicationContext)
             }
@@ -180,7 +187,7 @@ class RecordingService : Service() {
             }.getOrNull()
 
             if (projection == null) {
-                CaptureRuntimeState.postStatus("Fallback screenshot failed to start.")
+                CaptureRuntimeState.postStatus("Screenshot capture failed to start.")
                 stopForegroundAndSelf()
                 return@launch
             }
@@ -194,6 +201,7 @@ class RecordingService : Service() {
                         HapticsHelper.singlePulse(applicationContext)
                     }
                     CaptureRuntimeState.postStatus(message)
+                    Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
                     stopForegroundAndSelf()
                 }
             }
@@ -208,6 +216,7 @@ class RecordingService : Service() {
         recorder = null
         CaptureRuntimeState.setRecording(false)
         CaptureRuntimeState.postStatus(message)
+        Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
         if (hapticsEnabled) {
             HapticsHelper.doublePulse(applicationContext)
         }

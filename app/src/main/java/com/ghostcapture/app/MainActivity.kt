@@ -1,6 +1,5 @@
-﻿package com.ghostcapture.app
+package com.ghostcapture.app
 
-import com.ghostcapture.app.util.runSafely
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
@@ -55,6 +54,7 @@ import com.ghostcapture.app.ui.theme.GhostCaptureTheme
 import com.ghostcapture.app.update.AppUpdater
 import com.ghostcapture.app.update.UpdateInfo
 import com.ghostcapture.app.util.PermissionHelper
+import com.ghostcapture.app.util.runSafely
 import kotlinx.coroutines.launch
 
 private enum class MainTab(val label: String, val icon: ImageVector) {
@@ -127,7 +127,8 @@ class MainActivity : ComponentActivity() {
             canDrawOverlays = PermissionHelper.canDrawOverlays(this),
             hasNotifications = PermissionHelper.hasNotificationsPermission(this),
             hasRecordAudio = PermissionHelper.hasRecordAudioPermission(this),
-            isAccessibilityEnabled = PermissionHelper.isAccessibilityServiceEnabled(this),
+            isAccessibilityConnected = PermissionHelper.isAccessibilityServiceConnected(),
+            isAccessibilityEnabledInSettings = PermissionHelper.isAccessibilityServiceEnabledInSettings(this),
             isIgnoringBatteryOptimizations = PermissionHelper.isIgnoringBatteryOptimizations(this)
         )
     }
@@ -137,25 +138,30 @@ class MainActivity : ComponentActivity() {
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
             Uri.parse("package:$packageName")
         )
-        startActivity(intent)
+        runSafely { startActivity(intent) }
     }
 
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            if (!PermissionHelper.hasNotificationsPermission(this)) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
 
     private fun requestAudioPermission() {
-        audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        if (!PermissionHelper.hasRecordAudioPermission(this)) {
+            audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     private fun openAccessibilitySettings() {
-        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        runSafely { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
     }
 
     @SuppressLint("BatteryLife")
     private fun requestUnrestrictedBattery() {
+        if (PermissionHelper.isIgnoringBatteryOptimizations(this)) return
         val directIntent = Intent(
             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
             Uri.parse("package:$packageName")
@@ -222,6 +228,14 @@ private fun GhostCaptureRoot(
         }
     }
 
+    val handleOpenAccessibilitySetup: () -> Unit = {
+        if (settings.accessibilityDisclosureAccepted) {
+            onOpenAccessibilitySettings()
+        } else {
+            showA11yDisclosure = true
+        }
+    }
+
     Scaffold(
         topBar = {
             CenterAlignedTopAppBar(
@@ -273,11 +287,15 @@ private fun GhostCaptureRoot(
                         }
                     },
                     onQuickScreenshot = {
+                        // Never request MediaProjection screen-recording consent for a screenshot
                         val handled = GhostAccessibilityService.requestScreenshot { _, msg ->
                             CaptureRuntimeState.postStatus(msg)
                         }
                         if (!handled) {
-                            ProjectionConsentActivity.launchForScreenshot(context)
+                            CaptureRuntimeState.postStatus(
+                                "Enable Instant Screenshot in Accessibility Settings for 1-tap screenshots."
+                            )
+                            handleOpenAccessibilitySetup()
                         }
                     },
                     onToggleRecording = {
@@ -290,7 +308,7 @@ private fun GhostCaptureRoot(
                     onRequestOverlayPermission = onOpenOverlaySettings,
                     onRequestNotificationsPermission = onRequestNotifications,
                     onRequestAudioPermission = onRequestAudio,
-                    onRequestAccessibility = { showA11yDisclosure = true },
+                    onRequestAccessibility = handleOpenAccessibilitySetup,
                     onRequestBatteryUnrestricted = onRequestBatteryUnrestricted
                 )
 
@@ -378,7 +396,7 @@ private fun GhostCaptureRoot(
             onDecline = {
                 showA11yDisclosure = false
                 scope.launch { settingsRepo.setAccessibilityDisclosureAccepted(false) }
-                CaptureRuntimeState.postStatus("Accessibility declined. Using MediaProjection fallback.")
+                CaptureRuntimeState.postStatus("Accessibility permission is required for 1-tap screenshots without screen-sharing popups.")
             }
         )
     }

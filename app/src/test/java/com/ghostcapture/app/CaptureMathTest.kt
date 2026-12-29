@@ -32,6 +32,25 @@ class CaptureMathTest {
     }
 
     @Test
+    fun rebaseMonotonicPtsUs_zeroBasesLargeMonotonicTimestamps() {
+        val base = 9_500_000_000L
+        assertEquals(0L, CaptureMath.rebaseMonotonicPtsUs(base, base, -1L))
+        assertEquals(16_666L, CaptureMath.rebaseMonotonicPtsUs(base + 16_666L, base, 0L))
+        assertEquals(33_333L, CaptureMath.rebaseMonotonicPtsUs(base + 33_333L, base, 16_666L))
+    }
+
+    @Test
+    fun rebaseMonotonicPtsUs_enforcesStrictMonotonicityOnDuplicateOrBackwardsPts() {
+        val base = 1_000_000L
+        // Duplicate timestamp must advance by 1us
+        assertEquals(101L, CaptureMath.rebaseMonotonicPtsUs(base + 100L, base, 100L))
+        // Out-of-order / backwards timestamp must advance by 1us past lastPtsUs
+        assertEquals(101L, CaptureMath.rebaseMonotonicPtsUs(base + 50L, base, 100L))
+        // Raw timestamp earlier than base clamps to 0 when no prior frame exists
+        assertEquals(0L, CaptureMath.rebaseMonotonicPtsUs(base - 500L, base, -1L))
+    }
+
+    @Test
     fun clampObscuringAlpha_enforcesAndroid12MaxOpacity() {
         assertEquals(0.8f, CaptureMath.clampObscuringAlpha(0.95f, 0.8f), 0.0001f)
         assertEquals(0.75f, CaptureMath.clampObscuringAlpha(0.95f, 0.75f), 0.0001f)

@@ -1,10 +1,11 @@
-﻿package com.ghostcapture.app.overlay
+package com.ghostcapture.app.overlay
 
-import com.ghostcapture.app.util.runSafely
 import android.annotation.SuppressLint
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -17,7 +18,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
+import android.service.quicksettings.TileService
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
@@ -26,6 +29,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.ghostcapture.app.GhostCaptureApp
@@ -36,28 +40,31 @@ import com.ghostcapture.app.data.CaptureRuntimeState
 import com.ghostcapture.app.data.EdgeSide
 import com.ghostcapture.app.data.GhostSettings
 import com.ghostcapture.app.service.GhostAccessibilityService
+import com.ghostcapture.app.service.GhostTileService
 import com.ghostcapture.app.service.RecordingService
 import com.ghostcapture.app.util.CaptureMath
 import com.ghostcapture.app.util.DisplayCompat
 import com.ghostcapture.app.util.HapticsHelper
+import com.ghostcapture.app.util.PermissionHelper
+import com.ghostcapture.app.util.runSafely
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Lightweight floating Ghost Trigger overlay using classic Android Views & WindowManager.
+ * Persistent floating Ghost Trigger overlay using classic Android Views & WindowManager.
  *
- * Design rules from Technical Blueprint:
- * - TYPE_APPLICATION_OVERLAY without FLAG_SECURE (FLAG_SECURE produces a black box in MediaProjection!).
- * - Configurable 0%â€“100% idle opacity (recommended 0â€“15% Ghost Mode); even at 0% (Color.TRANSPARENT),
- *   the small 40dp Ã— 40dp docked target still captures taps cleanly without blocking vertical Reels swipes.
- * - Single tap (GestureDetector.onSingleTapConfirmed): hides overlay for 2 frames -> screenshot -> haptic buzz.
- * - Double tap: starts/stops continuous recording with double haptic pulse; stays at 0% opacity while recording.
+ * - Runs independently of MainActivity as a foreground service (`stopWithTask="false"`, `START_STICKY`).
+ * - Single tap (`onSingleTapConfirmed`): hides trigger for 2 frames -> instant zero-popup screenshot via
+ *   [GhostAccessibilityService] (never requests MediaProjection screen-recording permission).
+ * - Double tap (`onDoubleTapEvent` on ACTION_UP): starts/stops screen recording cleanly without triggering
+ *   a screenshot on the first tap, with a visible red recording indicator while active.
  * - Long press + drag: raises opacity to <= 80% (Android 12+ Untrusted Touch compliant) to reposition
  *   or drag onto bottom dismiss zone.
  */
@@ -75,11 +82,14 @@ class OverlayService : Service() {
     private var dismissZoneParams: WindowManager.LayoutParams? = null
 
     private var currentSettings = GhostSettings()
+    private var hasLoadedSettingsOnce = false
     private var isDragging = false
     private var isHoveringDismiss = false
     private var isCapturingScreenshot = false
     private var isLocatePulsing = false
     private var isOverlayAttached = false
+    private var isRecordingStyleApplied = false
+    private var lastDoubleTapElapsedMs = 0L
 
     private var dragStartRawX = 0f
     private var dragStartRawY = 0f
@@ -94,6 +104,24 @@ class OverlayService : Service() {
             .alpha(targetAlpha)
             .setDuration(350L)
             .start()
+    }
+
+    private val screenshotWatchdogRunnable = Runnable {
+        if (isCapturingScreenshot) {
+            isCapturingScreenshot = false
+            if (isOverlayAttached && !CaptureRuntimeState.state.value.isConsentDialogActive) {
+                triggerContainer.visibility = View.VISIBLE
+                applyVisualOpacity()
+            }
+        }
+    }
+
+    private val recordingLaunchWatchdogRunnable = Runnable {
+        val state = CaptureRuntimeState.state.value
+        if (!state.isRecording && !state.isConsentDialogActive) {
+            postStartRecordingFallbackNotification()
+            showToast("Tap the GhostCapture notification to start recording.")
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -121,6 +149,7 @@ class OverlayService : Service() {
             createAndAttachOverlay()
             observeStateFlows()
             runLocatePulse()
+            requestQuickSettingsTileSync()
         } else if (intent?.action == ACTION_LOCATE) {
             runLocatePulse()
         }
@@ -134,7 +163,7 @@ class OverlayService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Keep the Always-On Ghost Trigger alive when the user swipes GhostCapture from Recents.
+        // Keep the Always-On Ghost Trigger alive when the user closes or swipes GhostCapture from Recents.
         if (currentSettings.keepAlwaysOn && Settings.canDrawOverlays(this) && isOverlayAttached) {
             runSafely { startForegroundCompat() }
         }
@@ -170,8 +199,9 @@ class OverlayService : Service() {
             sizePx,
             sizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            // IMPORTANT: Never add FLAG_SECURE! Keep non-focusable so underlying apps stay interactive.
+            // IMPORTANT: Never add FLAG_SECURE! Keep non-focusable & non-touch-modal so underlying apps work normally.
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -186,7 +216,7 @@ class OverlayService : Service() {
         }
 
         triggerDot = View(this).apply {
-            background = buildTriggerDrawable()
+            background = buildTriggerDrawable(recording = false)
         }
         val dotMargin = dpToPx(4)
         val dotLp = FrameLayout.LayoutParams(
@@ -209,9 +239,15 @@ class OverlayService : Service() {
                     return true
                 }
 
-                override fun onDoubleTap(e: MotionEvent): Boolean {
-                    if (!isDragging) {
-                        handleDoubleTapRecordToggle()
+                override fun onDoubleTapEvent(e: MotionEvent): Boolean {
+                    // Fire on ACTION_UP of the second tap so the finger is lifted cleanly
+                    // before launching MediaProjection consent, and debounce duplicate events.
+                    if (!isDragging && e.actionMasked == MotionEvent.ACTION_UP) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastDoubleTapElapsedMs > 600L) {
+                            lastDoubleTapElapsedMs = now
+                            handleDoubleTapRecordToggle()
+                        }
                     }
                     return true
                 }
@@ -242,7 +278,7 @@ class OverlayService : Service() {
         windowManager.addView(triggerContainer, triggerParams)
         isOverlayAttached = true
         CaptureRuntimeState.setOverlayActive(true)
-        applyVisualOpacity()
+        applyVisualAppearance()
     }
 
     private fun observeStateFlows() {
@@ -251,6 +287,9 @@ class OverlayService : Service() {
             app.settingsRepository.settingsFlow.collectLatest { settings ->
                 val sizeChanged = settings.triggerSizeDp != currentSettings.triggerSizeDp
                 val edgeChanged = settings.snapEdge != currentSettings.snapEdge
+                val yChanged = abs(settings.triggerYFraction - currentSettings.triggerYFraction) > 0.005f
+                val isInitialLoad = !hasLoadedSettingsOnce
+                hasLoadedSettingsOnce = true
                 currentSettings = settings
                 if (isOverlayAttached && !isDragging) {
                     if (sizeChanged) {
@@ -258,11 +297,11 @@ class OverlayService : Service() {
                         triggerParams.width = sizePx
                         triggerParams.height = sizePx
                     }
-                    if (edgeChanged || sizeChanged) {
+                    if (isInitialLoad || edgeChanged || sizeChanged || yChanged) {
                         reclampAndSnapPosition()
                     }
                     if (!isLocatePulsing) {
-                        applyVisualOpacity()
+                        applyVisualAppearance()
                     }
                 }
             }
@@ -271,12 +310,15 @@ class OverlayService : Service() {
         serviceScope.launch {
             CaptureRuntimeState.state.collectLatest { state ->
                 if (!isOverlayAttached) return@collectLatest
+                if (state.isConsentDialogActive || state.isRecording) {
+                    mainHandler.removeCallbacks(recordingLaunchWatchdogRunnable)
+                }
                 if (state.isConsentDialogActive) {
                     triggerContainer.visibility = View.INVISIBLE
                 } else if (!isCapturingScreenshot) {
                     triggerContainer.visibility = View.VISIBLE
                     if (!isDragging && !isLocatePulsing) {
-                        applyVisualOpacity()
+                        applyVisualAppearance()
                     }
                 }
             }
@@ -302,9 +344,20 @@ class OverlayService : Service() {
         return when {
             isCapturingScreenshot -> 0f
             isDragging -> CaptureMath.clampObscuringAlpha(0.80f, maxAllowed)
-            isRecording -> 0f // Invisible during recording so it never appears in the MP4
+            // Keep a clear, unmistakable red recording indicator visible while recording
+            isRecording -> CaptureMath.clampObscuringAlpha(0.75f, maxAllowed)
             else -> currentSettings.idleOpacity.coerceIn(0f, 1f)
         }
+    }
+
+    private fun applyVisualAppearance() {
+        if (!isOverlayAttached) return
+        val isRecording = CaptureRuntimeState.state.value.isRecording
+        if (isRecording != isRecordingStyleApplied) {
+            isRecordingStyleApplied = isRecording
+            triggerDot.background = buildTriggerDrawable(recording = isRecording)
+        }
+        applyVisualOpacity()
     }
 
     private fun applyVisualOpacity() {
@@ -340,12 +393,29 @@ class OverlayService : Service() {
 
     private fun handleSingleTapScreenshot() {
         if (isCapturingScreenshot) return
+
+        // Never request MediaProjection screen-recording consent for a single-tap screenshot.
+        if (!GhostAccessibilityService.isConnected) {
+            val enabledInSettings = PermissionHelper.isAccessibilityServiceEnabledInSettings(this)
+            val msg = if (enabledInSettings) {
+                "Instant Screenshot service paused by Android. Toggle it off & on in Accessibility Settings."
+            } else {
+                "Enable GhostCapture Instant Screenshot in Accessibility Settings for 1-tap screenshots."
+            }
+            CaptureRuntimeState.postStatus(msg)
+            showToast(msg)
+            postEnableAccessibilityNotification(enabledInSettings)
+            return
+        }
+
         isCapturingScreenshot = true
         mainHandler.removeCallbacks(locateFadeRunnable)
         isLocatePulsing = false
 
-        // Hide overlay for 1â€“2 frames so it never appears in the screenshot
+        // Hide overlay for 2 animation frames so it never appears in the screenshot
         triggerContainer.visibility = View.INVISIBLE
+        mainHandler.removeCallbacks(screenshotWatchdogRunnable)
+        mainHandler.postDelayed(screenshotWatchdogRunnable, 3000L)
 
         triggerContainer.postOnAnimation {
             triggerContainer.postOnAnimation {
@@ -355,30 +425,27 @@ class OverlayService : Service() {
                     }
                 }
                 if (!handledByA11y) {
-                    // Fallback: MediaProjection + ImageReader single-frame capture
-                    mainHandler.postDelayed({
-                        isCapturingScreenshot = false
-                        if (isOverlayAttached && !CaptureRuntimeState.state.value.isConsentDialogActive) {
-                            triggerContainer.visibility = View.VISIBLE
-                            applyVisualOpacity()
-                        }
-                    }, 350L)
-                    ProjectionConsentActivity.launchForScreenshot(applicationContext)
+                    restoreAfterScreenshot(
+                        false,
+                        "Instant Screenshot service disconnected. Re-enable in Accessibility Settings."
+                    )
                 }
             }
         }
     }
 
     private fun restoreAfterScreenshot(success: Boolean, message: String) {
+        mainHandler.removeCallbacks(screenshotWatchdogRunnable)
         isCapturingScreenshot = false
         if (isOverlayAttached && !CaptureRuntimeState.state.value.isConsentDialogActive) {
             triggerContainer.visibility = View.VISIBLE
-            applyVisualOpacity()
+            applyVisualAppearance()
         }
         if (success && currentSettings.hapticFeedback) {
             HapticsHelper.singlePulse(applicationContext)
         }
         CaptureRuntimeState.postStatus(message)
+        showToast(message)
     }
 
     private fun handleDoubleTapRecordToggle() {
@@ -389,7 +456,70 @@ class OverlayService : Service() {
             if (currentSettings.hapticFeedback) {
                 HapticsHelper.doublePulse(applicationContext)
             }
-            ProjectionConsentActivity.launchForRecording(applicationContext)
+            mainHandler.removeCallbacks(recordingLaunchWatchdogRunnable)
+            val launched = ProjectionConsentActivity.launchForRecording(applicationContext)
+            if (launched) {
+                // If an OEM blocks background activity launch silently, surface a 1-tap notification fallback
+                mainHandler.postDelayed(recordingLaunchWatchdogRunnable, 1200L)
+            } else {
+                postStartRecordingFallbackNotification()
+                showToast("Tap the GhostCapture notification to start recording.")
+            }
+        }
+    }
+
+    private fun postEnableAccessibilityNotification(alreadyEnabledInSettings: Boolean) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val settingsIntent = PendingIntent.getActivity(
+            this,
+            31,
+            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val title = if (alreadyEnabledInSettings) {
+            "Reconnect Instant Screenshot Service"
+        } else {
+            "Enable Instant Screenshots"
+        }
+        val text = if (alreadyEnabledInSettings) {
+            "Tap to open Accessibility Settings and toggle GhostCapture off and on."
+        } else {
+            "Tap to enable GhostCapture Instant Screenshot (zero screen-sharing popups)."
+        }
+        val notif = NotificationCompat.Builder(this, GhostCaptureApp.CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_ghost_notif)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setAutoCancel(true)
+            .setContentIntent(settingsIntent)
+            .build()
+        nm.notify(ALERT_A11Y_NOTIFICATION_ID, notif)
+    }
+
+    private fun postStartRecordingFallbackNotification() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val recordPendingIntent = PendingIntent.getActivity(
+            this,
+            32,
+            ProjectionConsentActivity.createRecordingIntent(applicationContext),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = NotificationCompat.Builder(this, GhostCaptureApp.CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_ghost_notif)
+            .setContentTitle("Start Screen Recording")
+            .setContentText("Tap to confirm Android's screen recording prompt.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(recordPendingIntent)
+            .build()
+        nm.notify(ALERT_RECORD_NOTIFICATION_ID, notif)
+    }
+
+    private fun showToast(message: String) {
+        mainHandler.post {
+            runSafely {
+                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -463,7 +593,7 @@ class OverlayService : Service() {
         serviceScope.launch {
             app.settingsRepository.setTriggerPosition(snapEdge, yFraction)
         }
-        applyVisualOpacity()
+        applyVisualAppearance()
     }
 
     private fun showDismissZone() {
@@ -475,7 +605,7 @@ class OverlayService : Service() {
             background = buildDismissDrawable(highlighted = false)
             addView(
                 TextView(this@OverlayService).apply {
-                    text = "Ã—"
+                    text = "×"
                     setTextColor(Color.WHITE)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
                     gravity = Gravity.CENTER
@@ -498,7 +628,7 @@ class OverlayService : Service() {
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             y = dpToPx(56)
-            // Strict Android 12â€“16 Untrusted Touch compliance: set obscuring opacity on WindowManager.LayoutParams
+            // Strict Android 12–16 Untrusted Touch compliance: set obscuring opacity on WindowManager.LayoutParams
             alpha = CaptureMath.clampObscuringAlpha(0.78f, maxAllowed)
         }
 
@@ -523,11 +653,16 @@ class OverlayService : Service() {
         dismissZoneParams = null
     }
 
-    private fun buildTriggerDrawable(): GradientDrawable {
+    private fun buildTriggerDrawable(recording: Boolean): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(Color.parseColor("#7C83FF"))
-            setStroke(dpToPx(2), Color.parseColor("#E2E8F0"))
+            if (recording) {
+                setColor(Color.parseColor("#EF4444"))
+                setStroke(dpToPx(3), Color.WHITE)
+            } else {
+                setColor(Color.parseColor("#7C83FF"))
+                setStroke(dpToPx(2), Color.parseColor("#E2E8F0"))
+            }
         }
     }
 
@@ -564,35 +699,52 @@ class OverlayService : Service() {
         return NotificationCompat.Builder(this, GhostCaptureApp.CHANNEL_OVERLAY)
             .setSmallIcon(R.drawable.ic_ghost_notif)
             .setContentTitle("Ghost Trigger active")
-            .setContentText("Single tap: screenshot â€¢ Double tap: record â€¢ Long press: move")
+            .setContentText("Single tap: screenshot • Double tap: record • Long press: move")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(0, "Hide Trigger", stopIntent)
             .build()
     }
 
+    private fun requestQuickSettingsTileSync() {
+        runSafely {
+            TileService.requestListeningState(
+                applicationContext,
+                ComponentName(applicationContext, GhostTileService::class.java)
+            )
+        }
+    }
+
     private fun stopOverlayAndSelf() {
         mainHandler.removeCallbacks(locateFadeRunnable)
+        mainHandler.removeCallbacks(screenshotWatchdogRunnable)
+        mainHandler.removeCallbacks(recordingLaunchWatchdogRunnable)
         isLocatePulsing = false
+        isCapturingScreenshot = false
         hideDismissZone()
         if (isOverlayAttached) {
             runSafely { windowManager.removeView(triggerContainer) }
             isOverlayAttached = false
         }
         CaptureRuntimeState.setOverlayActive(false)
+        requestQuickSettingsTileSync()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(locateFadeRunnable)
+        mainHandler.removeCallbacks(screenshotWatchdogRunnable)
+        mainHandler.removeCallbacks(recordingLaunchWatchdogRunnable)
         isLocatePulsing = false
+        isCapturingScreenshot = false
         hideDismissZone()
         if (isOverlayAttached) {
             runSafely { windowManager.removeView(triggerContainer) }
             isOverlayAttached = false
         }
         CaptureRuntimeState.setOverlayActive(false)
+        requestQuickSettingsTileSync()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -607,6 +759,8 @@ class OverlayService : Service() {
 
     companion object {
         const val NOTIFICATION_ID = 2001
+        private const val ALERT_A11Y_NOTIFICATION_ID = 2101
+        private const val ALERT_RECORD_NOTIFICATION_ID = 2102
         const val ACTION_START = "com.ghostcapture.overlay.START"
         const val ACTION_STOP = "com.ghostcapture.overlay.STOP"
         const val ACTION_LOCATE = "com.ghostcapture.overlay.LOCATE"
