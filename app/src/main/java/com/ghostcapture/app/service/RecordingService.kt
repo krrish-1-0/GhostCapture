@@ -21,6 +21,7 @@ import com.ghostcapture.app.capture.ShakeDetector
 import com.ghostcapture.app.data.CaptureRuntimeState
 import com.ghostcapture.app.util.CaptureMath
 import com.ghostcapture.app.util.HapticsHelper
+import com.ghostcapture.app.util.runSafely
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,7 +50,6 @@ class RecordingService : Service() {
         when (intent?.action) {
             ACTION_START_RECORDING -> handleStartRecording(intent)
             ACTION_STOP_RECORDING -> handleStopRecording()
-            ACTION_FALLBACK_SCREENSHOT -> handleFallbackScreenshot(intent)
         }
         return START_NOT_STICKY
     }
@@ -98,7 +98,7 @@ class RecordingService : Service() {
                 mediaProjection = projection,
                 settings = settings,
                 onStoppedExternally = { _, message ->
-                    serviceScope.launch {
+                    serviceScope.launch(Dispatchers.Main.immediate) {
                         cleanupAfterRecording(settings.hapticFeedback, message)
                     }
                 }
@@ -165,49 +165,6 @@ class RecordingService : Service() {
         }
     }
 
-    private fun handleFallbackScreenshot(intent: Intent) {
-        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-        val resultData = extractResultData(intent)
-        if (resultCode != Activity.RESULT_OK || resultData == null) {
-            stopSelf()
-            return
-        }
-
-        startForegroundCompat(
-            NOTIFICATION_ID,
-            buildFallbackScreenshotNotification()
-        )
-
-        serviceScope.launch {
-            val app = application as GhostCaptureApp
-            val settings = app.settingsRepository.settingsFlow.first()
-            val projectionManager = getSystemService(MediaProjectionManager::class.java)
-            val projection = runCatching {
-                projectionManager?.getMediaProjection(resultCode, resultData)
-            }.getOrNull()
-
-            if (projection == null) {
-                CaptureRuntimeState.postStatus("Screenshot capture failed to start.")
-                stopForegroundAndSelf()
-                return@launch
-            }
-
-            MediaProjectionRecorder.captureSingleFrameScreenshot(
-                context = applicationContext,
-                mediaProjection = projection
-            ) { success, message ->
-                serviceScope.launch(Dispatchers.Main.immediate) {
-                    if (success && settings.hapticFeedback) {
-                        HapticsHelper.singlePulse(applicationContext)
-                    }
-                    CaptureRuntimeState.postStatus(message)
-                    Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
-                    stopForegroundAndSelf()
-                }
-            }
-        }
-    }
-
     private fun cleanupAfterRecording(hapticsEnabled: Boolean, message: String) {
         timerJob?.cancel()
         timerJob = null
@@ -265,14 +222,6 @@ class RecordingService : Service() {
             .build()
     }
 
-    private fun buildFallbackScreenshotNotification(): Notification {
-        return NotificationCompat.Builder(this, GhostCaptureApp.CHANNEL_RECORDING)
-            .setSmallIcon(R.drawable.ic_ghost_notif)
-            .setContentTitle("Capturing screenshot…")
-            .setOngoing(true)
-            .build()
-    }
-
     @Suppress("DEPRECATION")
     private fun extractResultData(intent: Intent): Intent? {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -285,7 +234,12 @@ class RecordingService : Service() {
     override fun onDestroy() {
         timerJob?.cancel()
         shakeDetector?.stop()
-        recorder?.stopAndFinalize()
+        val lingeringRecorder = recorder
+        recorder = null
+        if (lingeringRecorder != null) {
+            // Never block Main thread in onDestroy() (join can take up to 5.5s -> ANR)
+            Thread({ runSafely { lingeringRecorder.stopAndFinalize() } }, "GhostRecorderFinalize").start()
+        }
         CaptureRuntimeState.setRecording(false)
         serviceScope.cancel()
         super.onDestroy()
@@ -295,7 +249,6 @@ class RecordingService : Service() {
         const val NOTIFICATION_ID = 2002
         const val ACTION_START_RECORDING = "com.ghostcapture.action.START_RECORDING"
         const val ACTION_STOP_RECORDING = "com.ghostcapture.action.STOP_RECORDING"
-        const val ACTION_FALLBACK_SCREENSHOT = "com.ghostcapture.action.FALLBACK_SCREENSHOT"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
 

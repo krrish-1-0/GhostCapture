@@ -20,7 +20,6 @@ import com.ghostcapture.app.service.RecordingService
  */
 class ProjectionConsentActivity : ComponentActivity() {
 
-    private var mode: String = MODE_RECORD
     private var consentLaunched = false
 
     private val consentLauncher = registerForActivityResult(
@@ -30,13 +29,8 @@ class ProjectionConsentActivity : ComponentActivity() {
         CaptureRuntimeState.setConsentDialogActive(false)
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            val action = if (mode == MODE_SCREENSHOT) {
-                RecordingService.ACTION_FALLBACK_SCREENSHOT
-            } else {
-                RecordingService.ACTION_START_RECORDING
-            }
             val serviceIntent = Intent(this, RecordingService::class.java).apply {
-                this.action = action
+                action = RecordingService.ACTION_START_RECORDING
                 putExtra(RecordingService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(RecordingService.EXTRA_RESULT_DATA, data)
             }
@@ -49,21 +43,20 @@ class ProjectionConsentActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleConsentIntent(intent)
+        handleConsentIntent()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleConsentIntent(intent)
+        handleConsentIntent()
     }
 
-    private fun handleConsentIntent(intent: Intent?) {
+    private fun handleConsentIntent() {
         if (consentLaunched) return
-        mode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_RECORD
 
         // Guard against duplicate recording launch
-        if (mode == MODE_RECORD && CaptureRuntimeState.state.value.isRecording) {
+        if (CaptureRuntimeState.state.value.isRecording) {
             finish()
             return
         }
@@ -109,13 +102,8 @@ class ProjectionConsentActivity : ComponentActivity() {
     }
 
     companion object {
-        const val EXTRA_MODE = "extra_mode"
-        const val MODE_RECORD = "mode_record"
-        const val MODE_SCREENSHOT = "mode_screenshot"
-
         fun createRecordingIntent(context: Context): Intent {
             return Intent(context, ProjectionConsentActivity::class.java).apply {
-                putExtra(EXTRA_MODE, MODE_RECORD)
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_CLEAR_TOP or

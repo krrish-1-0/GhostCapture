@@ -101,7 +101,7 @@
             </intent-filter>
         </service>
 
-        <!-- Restores Always-On Ghost Trigger after reboot or app update -->
+        <!-- Restores Always-On Ghost Trigger after reboot or app update (system broadcasts only) -->
         <receiver
             android:name=".service.OverlayRestartReceiver"
             android:exported="true">
@@ -110,6 +110,11 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- Non-exported receiver for internal AlarmManager overlay wake-restarts -->
+        <receiver
+            android:name=".service.InternalOverlayRestartReceiver"
+            android:exported="false" />
 
         <!-- FileProvider for installing downloaded GitHub Release APKs -->
         <provider

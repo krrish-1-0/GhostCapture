@@ -2,17 +2,21 @@ package com.ghostcapture.app.update
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import com.ghostcapture.app.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 
 data class UpdateInfo(
     val latestVersionCode: Int,
@@ -29,6 +33,30 @@ object AppUpdater {
     private const val REPO_BASE_URL = "https://github.com/krrish-1-0/GhostCapture"
     private const val MANIFEST_PATH = "/raw/main/updates/version.json"
     private const val MIN_VALID_APK_BYTES = 1_000_000L
+    const val PROGRESS_INDETERMINATE = -1f
+
+    // Single-flight mutex prevents MainActivity and OverlayService from racing on the same .apk.tmp file
+    private val downloadMutex = Mutex()
+
+    /**
+     * Validates that a URL uses strict HTTPS with a non-blank host, preventing protocol downgrade
+     * attacks during update checks and APK redirects.
+     */
+    fun isAllowedHttpsUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        return runCatching {
+            val parsed = URL(url)
+            parsed.protocol.equals("https", ignoreCase = true) && parsed.host.isNotBlank()
+        }.getOrDefault(false)
+    }
+
+    fun formatNetworkError(error: Throwable): String {
+        return when (error) {
+            is UnknownHostException -> "No internet connection"
+            is SocketTimeoutException -> "Connection timed out"
+            else -> error.message?.takeIf { it.isNotBlank() } ?: "Network error"
+        }
+    }
 
     private fun openFollowingRedirects(
         startUrl: String,
@@ -38,6 +66,7 @@ object AppUpdater {
     ): HttpURLConnection {
         var currentUrl = startUrl
         repeat(6) {
+            require(isAllowedHttpsUrl(currentUrl)) { "Blocked non-HTTPS update URL." }
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
@@ -57,7 +86,9 @@ object AppUpdater {
                 if (location.isNullOrBlank()) {
                     throw IllegalStateException("Redirect missing Location header (HTTP $code)")
                 }
-                currentUrl = URL(URL(currentUrl), location).toString()
+                val resolved = URL(URL(currentUrl), location).toString()
+                require(isAllowedHttpsUrl(resolved)) { "Blocked insecure redirect target." }
+                currentUrl = resolved
             } else {
                 return conn
             }
@@ -108,60 +139,67 @@ object AppUpdater {
         versionName: String,
         onProgress: (Float) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            // Reuse already-downloaded APK instead of re-downloading
-            getCachedApk(context, versionName)?.let { cached ->
-                onProgress(1f)
-                return@runCatching cached
-            }
-
-            require(apkUrl.startsWith(REPO_BASE_URL)) { "Invalid APK download URL" }
-            val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            updatesDir.listFiles()?.forEach { it.delete() }
-
-            val tmpFile = File(updatesDir, "GhostCapture-$versionName.apk.tmp")
-            val outFile = File(updatesDir, "GhostCapture-$versionName.apk")
-
-            val connection = openFollowingRedirects(
-                startUrl = apkUrl,
-                connectTimeoutMs = 15_000,
-                readTimeoutMs = 45_000
-            )
-            try {
-                if (connection.responseCode !in 200..299) {
-                    throw IllegalStateException("Download failed with HTTP ${connection.responseCode}")
+        downloadMutex.withLock {
+            runCatching {
+                // Reuse already-downloaded APK instead of re-downloading
+                getCachedApk(context, versionName)?.let { cached ->
+                    onProgress(1f)
+                    return@runCatching cached
                 }
-                val totalBytes = connection.contentLengthLong
-                connection.inputStream.use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buffer = ByteArray(16 * 1024)
-                        var downloaded = 0L
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            if (totalBytes > 0L) {
-                                onProgress((downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
-                            }
-                        }
-                        output.flush()
+
+                require(apkUrl.startsWith(REPO_BASE_URL) && isAllowedHttpsUrl(apkUrl)) {
+                    "Invalid APK download URL"
+                }
+                val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+                updatesDir.listFiles()?.forEach { it.delete() }
+
+                val tmpFile = File(updatesDir, "GhostCapture-$versionName.apk.tmp")
+                val outFile = File(updatesDir, "GhostCapture-$versionName.apk")
+
+                val connection = openFollowingRedirects(
+                    startUrl = apkUrl,
+                    connectTimeoutMs = 15_000,
+                    readTimeoutMs = 45_000
+                )
+                try {
+                    if (connection.responseCode !in 200..299) {
+                        throw IllegalStateException("Download failed with HTTP ${connection.responseCode}")
                     }
+                    val totalBytes = connection.contentLengthLong
+                    if (totalBytes <= 0L) {
+                        onProgress(PROGRESS_INDETERMINATE)
+                    }
+                    connection.inputStream.use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buffer = ByteArray(16 * 1024)
+                            var downloaded = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                                downloaded += read
+                                if (totalBytes > 0L) {
+                                    onProgress((downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+                } finally {
+                    connection.disconnect()
                 }
-            } finally {
-                connection.disconnect()
-            }
 
-            if (!tmpFile.exists() || tmpFile.length() < MIN_VALID_APK_BYTES) {
-                tmpFile.delete()
-                throw IllegalStateException("Downloaded APK file is incomplete or corrupt.")
+                if (!tmpFile.exists() || tmpFile.length() < MIN_VALID_APK_BYTES) {
+                    tmpFile.delete()
+                    throw IllegalStateException("Downloaded APK file is incomplete or corrupt.")
+                }
+                if (!tmpFile.renameTo(outFile)) {
+                    tmpFile.copyTo(outFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                onProgress(1f)
+                outFile
             }
-            if (!tmpFile.renameTo(outFile)) {
-                tmpFile.copyTo(outFile, overwrite = true)
-                tmpFile.delete()
-            }
-            onProgress(1f)
-            outFile
         }
     }
 
@@ -169,7 +207,7 @@ object AppUpdater {
         if (!context.packageManager.canRequestPackageInstalls()) {
             val intent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}")
+                "package:${context.packageName}".toUri()
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
             return false

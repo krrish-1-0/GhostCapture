@@ -42,6 +42,7 @@ import com.ghostcapture.app.data.EdgeSide
 import com.ghostcapture.app.data.GhostSettings
 import com.ghostcapture.app.service.GhostAccessibilityService
 import com.ghostcapture.app.service.GhostTileService
+import com.ghostcapture.app.service.InternalOverlayRestartReceiver
 import com.ghostcapture.app.service.OverlayRestartReceiver
 import com.ghostcapture.app.service.RecordingService
 import com.ghostcapture.app.update.AppUpdater
@@ -104,6 +105,7 @@ class OverlayService : Service() {
         if (!isOverlayAttached) return@Runnable
         isLocatePulsing = false
         val targetAlpha = computeVisualAlpha()
+        applyWindowAlpha(targetAlpha)
         triggerDot.animate()
             .alpha(targetAlpha)
             .setDuration(350L)
@@ -201,15 +203,17 @@ class OverlayService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun createAndAttachOverlay() {
-        val sizePx = dpToPx(currentSettings.triggerSizeDp)
+        val touchSizePx = dpToPx(maxOf(currentSettings.triggerSizeDp, MIN_TOUCH_TARGET_DP))
+        val visualDotPx = dpToPx((currentSettings.triggerSizeDp - 8).coerceAtLeast(24))
         val screenBounds = DisplayCompat.getDisplayBounds(this)
-        val initialX = computeSnappedX(currentSettings.snapEdge, screenBounds.width(), sizePx)
+        val initialX = computeSnappedX(currentSettings.snapEdge, screenBounds.width(), touchSizePx)
         val rawY = (screenBounds.height() * currentSettings.triggerYFraction).roundToInt()
-        val initialY = clampY(rawY, screenBounds.height(), sizePx)
+        val initialY = clampY(rawY, screenBounds.height(), touchSizePx)
+        val maxAllowed = getSystemMaxObscuringOpacity()
 
         triggerParams = WindowManager.LayoutParams(
-            sizePx,
-            sizePx,
+            touchSizePx,
+            touchSizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             // IMPORTANT: Never add FLAG_SECURE! Keep non-focusable & non-touch-modal so underlying apps work normally.
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -220,23 +224,21 @@ class OverlayService : Service() {
             gravity = Gravity.TOP or Gravity.START
             x = initialX
             y = initialY
+            // Strict Android 12–16 Untrusted Touch compliance at the WindowManager level
+            alpha = CaptureMath.clampObscuringAlpha(0.80f, maxAllowed)
         }
 
         triggerContainer = FrameLayout(this).apply {
-            // Transparent hit area ensures taps register even when idleOpacity == 0%
+            // Transparent 48dp+ hit area ensures reliable taps even when idleOpacity == 0%
             setBackgroundColor(Color.TRANSPARENT)
+            contentDescription = "Ghost Capture trigger. Single tap for screenshot, double tap to record, long press to move."
         }
 
         triggerDot = View(this).apply {
             background = buildTriggerDrawable(recording = false)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        val dotMargin = dpToPx(4)
-        val dotLp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ).apply {
-            setMargins(dotMargin, dotMargin, dotMargin, dotMargin)
-        }
+        val dotLp = FrameLayout.LayoutParams(visualDotPx, visualDotPx, Gravity.CENTER)
         triggerContainer.addView(triggerDot, dotLp)
 
         val gestureDetector = GestureDetector(
@@ -305,9 +307,11 @@ class OverlayService : Service() {
                 currentSettings = settings
                 if (isOverlayAttached && !isDragging) {
                     if (sizeChanged) {
-                        val sizePx = dpToPx(settings.triggerSizeDp)
-                        triggerParams.width = sizePx
-                        triggerParams.height = sizePx
+                        val touchSizePx = dpToPx(maxOf(settings.triggerSizeDp, MIN_TOUCH_TARGET_DP))
+                        val visualDotPx = dpToPx((settings.triggerSizeDp - 8).coerceAtLeast(24))
+                        triggerParams.width = touchSizePx
+                        triggerParams.height = touchSizePx
+                        triggerDot.layoutParams = FrameLayout.LayoutParams(visualDotPx, visualDotPx, Gravity.CENTER)
                     }
                     if (isInitialLoad || edgeChanged || sizeChanged || yChanged) {
                         reclampAndSnapPosition()
@@ -345,7 +349,9 @@ class OverlayService : Service() {
         triggerDot.animate().cancel()
         isLocatePulsing = true
         val maxAllowed = getSystemMaxObscuringOpacity()
-        triggerDot.alpha = CaptureMath.clampObscuringAlpha(0.65f, maxAllowed)
+        val pulseAlpha = CaptureMath.clampObscuringAlpha(0.65f, maxAllowed)
+        applyWindowAlpha(pulseAlpha)
+        triggerDot.alpha = pulseAlpha
         mainHandler.postDelayed(locateFadeRunnable, 700L)
     }
 
@@ -358,7 +364,23 @@ class OverlayService : Service() {
             isDragging -> CaptureMath.clampObscuringAlpha(0.80f, maxAllowed)
             // Keep a clear, unmistakable red recording indicator visible while recording
             isRecording -> CaptureMath.clampObscuringAlpha(0.75f, maxAllowed)
-            else -> currentSettings.idleOpacity.coerceIn(0f, 1f)
+            // Enforce Android 12–16 Untrusted Touch cap even for user-selected idle opacity
+            else -> CaptureMath.clampObscuringAlpha(currentSettings.idleOpacity, maxAllowed)
+        }
+    }
+
+    /**
+     * Keeps WindowManager.LayoutParams.alpha strictly <= systemMaxObscuringOpacity so Android 12–16
+     * never rejects touches under Untrusted Touch rules, while keeping a >= 0.01f floor so OEMs still
+     * deliver taps to the hit area when idleOpacity == 0%.
+     */
+    private fun applyWindowAlpha(visualAlpha: Float) {
+        if (!isOverlayAttached) return
+        val maxAllowed = getSystemMaxObscuringOpacity()
+        val safeWindowAlpha = CaptureMath.clampObscuringAlpha(maxOf(visualAlpha, 0.01f), maxAllowed)
+        if (abs(triggerParams.alpha - safeWindowAlpha) > 0.005f) {
+            triggerParams.alpha = safeWindowAlpha
+            runSafely { windowManager.updateViewLayout(triggerContainer, triggerParams) }
         }
     }
 
@@ -375,7 +397,9 @@ class OverlayService : Service() {
     private fun applyVisualOpacity() {
         if (!isOverlayAttached) return
         triggerDot.animate().cancel()
-        triggerDot.alpha = computeVisualAlpha()
+        val alpha = computeVisualAlpha()
+        applyWindowAlpha(alpha)
+        triggerDot.alpha = alpha
     }
 
     private fun reclampAndSnapPosition() {
@@ -707,8 +731,8 @@ class OverlayService : Service() {
                 setColor(Color.parseColor("#EF4444"))
                 setStroke(dpToPx(3), Color.WHITE)
             } else {
-                setColor(Color.parseColor("#7C83FF"))
-                setStroke(dpToPx(2), Color.parseColor("#E2E8F0"))
+                setColor(Color.parseColor("#3B82F6"))
+                setStroke(dpToPx(2), Color.parseColor("#FAFAFA"))
             }
         }
     }
@@ -770,7 +794,7 @@ class OverlayService : Service() {
     }
 
     private fun buildRestartPendingIntent(requestCode: Int): PendingIntent {
-        val intent = Intent(applicationContext, OverlayRestartReceiver::class.java).apply {
+        val intent = Intent(applicationContext, InternalOverlayRestartReceiver::class.java).apply {
             action = OverlayRestartReceiver.ACTION_RESTART_OVERLAY
         }
         return PendingIntent.getBroadcast(
@@ -856,6 +880,7 @@ class OverlayService : Service() {
     }
 
     companion object {
+        private const val MIN_TOUCH_TARGET_DP = 48
         const val NOTIFICATION_ID = 2001
         private const val RESTART_REQUEST_CODE = 2050
         private const val RESTART_BACKUP_REQUEST_CODE = 2051

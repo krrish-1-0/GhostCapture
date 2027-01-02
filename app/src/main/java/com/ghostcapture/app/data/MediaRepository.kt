@@ -135,20 +135,24 @@ object MediaRepository {
         }
     }
 
-    suspend fun loadCaptures(context: Context): List<CapturedMediaItem> = withContext(Dispatchers.IO) {
-        val items = mutableListOf<CapturedMediaItem>()
-        val resolver = context.contentResolver
+    suspend fun loadCaptures(context: Context): List<CapturedMediaItem> {
+        return loadCapturesResult(context).getOrDefault(emptyList())
+    }
 
-        // Query app-created PNG screenshots (works under Scoped Storage without READ_MEDIA_IMAGES)
-        val imageProjection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.DATE_ADDED,
-            MediaStore.Images.Media.SIZE,
-            MediaStore.Images.Media.WIDTH,
-            MediaStore.Images.Media.HEIGHT
-        )
-        runSafely {
+    suspend fun loadCapturesResult(context: Context): Result<List<CapturedMediaItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val items = mutableListOf<CapturedMediaItem>()
+            val resolver = context.contentResolver
+
+            // Query app-created PNG screenshots (works under Scoped Storage without READ_MEDIA_IMAGES)
+            val imageProjection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.Images.Media.SIZE,
+                MediaStore.Images.Media.WIDTH,
+                MediaStore.Images.Media.HEIGHT
+            )
             resolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 imageProjection,
@@ -179,19 +183,17 @@ object MediaRepository {
                     )
                 }
             }
-        }
 
-        // Query app-created MP4 recordings (works under Scoped Storage without READ_MEDIA_VIDEO)
-        val videoProjection = arrayOf(
-            MediaStore.Video.Media._ID,
-            MediaStore.Video.Media.DISPLAY_NAME,
-            MediaStore.Video.Media.DATE_ADDED,
-            MediaStore.Video.Media.SIZE,
-            MediaStore.Video.Media.DURATION,
-            MediaStore.Video.Media.WIDTH,
-            MediaStore.Video.Media.HEIGHT
-        )
-        runSafely {
+            // Query app-created MP4 recordings (works under Scoped Storage without READ_MEDIA_VIDEO)
+            val videoProjection = arrayOf(
+                MediaStore.Video.Media._ID,
+                MediaStore.Video.Media.DISPLAY_NAME,
+                MediaStore.Video.Media.DATE_ADDED,
+                MediaStore.Video.Media.SIZE,
+                MediaStore.Video.Media.DURATION,
+                MediaStore.Video.Media.WIDTH,
+                MediaStore.Video.Media.HEIGHT
+            )
             resolver.query(
                 MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                 videoProjection,
@@ -224,9 +226,9 @@ object MediaRepository {
                     )
                 }
             }
-        }
 
-        items.sortedByDescending { it.dateAddedSec }
+            items.sortedByDescending { it.dateAddedSec }
+        }
     }
 
     suspend fun deleteCapture(context: Context, uri: Uri): Boolean = withContext(Dispatchers.IO) {

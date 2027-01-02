@@ -4,15 +4,12 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
-import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -20,7 +17,6 @@ import android.media.MediaMuxer
 import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Looper
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import com.ghostcapture.app.data.GhostSettings
@@ -30,7 +26,6 @@ import com.ghostcapture.app.data.RecordingResolution
 import com.ghostcapture.app.util.CaptureMath
 import com.ghostcapture.app.util.DisplayCompat
 import com.ghostcapture.app.util.runSafely
-import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -38,9 +33,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Native H.264 + AAC MediaCodec + AudioPlaybackCapture + MediaMuxer recording engine.
  *
  * Key Android 10–16 safeguards:
- * 1. Registers [MediaProjection.Callback] BEFORE calling createVirtualDisplay() (mandatory on API 34+).
- * 2. Rebases both video (Surface/CLOCK_MONOTONIC) and audio (AudioRecord) timestamps onto a unified
- *    zero-based monotonic timeline so MP4 duration and A/V sync are always valid.
+ * 1. Registers [MediaProjection.Callback] on a dedicated background HandlerThread BEFORE calling
+ *    createVirtualDisplay() (mandatory on API 34+, and prevents Main-thread ANRs when OS stops capture).
+ * 2. Aligns both video (Surface) and audio (AudioRecord) timestamps onto a shared recording-start
+ *    monotonic timeline so MP4 duration and A/V sync remain locked even when video frames start late.
  * 3. Drains both encoders cleanly until BUFFER_FLAG_END_OF_STREAM (with safety timeout) before stopping MediaMuxer.
  * 4. Falls back to safe 720p @ 30fps / 6 Mbps if a device's hardware H.264 encoder rejects higher settings.
  */
@@ -54,6 +50,7 @@ class MediaProjectionRecorder(
     private val isStopping = AtomicBoolean(false)
     private val muxerLock = Any()
 
+    private var callbackThread: HandlerThread? = null
     private var pendingTarget: PendingRecordingTarget? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var videoEncoder: MediaCodec? = null
@@ -65,6 +62,8 @@ class MediaProjectionRecorder(
     private var videoTrackIndex = -1
     private var audioTrackIndex = -1
     private var muxerStarted = false
+
+    @Volatile
     private var audioEnabled = false
     private var wroteAnyVideoFrame = false
 
@@ -72,16 +71,16 @@ class MediaProjectionRecorder(
     private var audioReadThread: Thread? = null
     private var audioDrainThread: Thread? = null
 
-    private var firstVideoPtsUs = -1L
+    private var videoBasePtsUs = Long.MIN_VALUE
     private var lastVideoPtsUs = -1L
-    private var firstAudioPtsUs = -1L
     private var lastAudioPtsUs = -1L
     private var startTimeNs = 0L
     private var currentDensityDpi = 0
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            // Triggered when user locks screen or taps Android 15+ status bar recording chip
+            // Runs on dedicated callbackThread (never Main thread) when user locks screen
+            // or taps Android 15+ status bar recording chip.
             if (isRunning.get() && !isStopping.get()) {
                 val (saved, msg) = stopAndFinalize()
                 onStoppedExternally(saved, msg)
@@ -122,8 +121,10 @@ class MediaProjectionRecorder(
                 ?: throw IllegalStateException("Failed to create MediaStore MP4 entry")
             pendingTarget = target
 
-            // 1. Register MediaProjection.Callback BEFORE creating VirtualDisplay (mandatory on Android 14+)
-            mediaProjection.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+            // 1. Register MediaProjection.Callback on background thread BEFORE creating VirtualDisplay
+            val cbThread = HandlerThread("GhostProjectionCb").apply { start() }
+            callbackThread = cbThread
+            mediaProjection.registerCallback(projectionCallback, Handler(cbThread.looper))
 
             // 2. Configure MediaMuxer directly on MediaStore ParcelFileDescriptor
             mediaMuxer = MediaMuxer(
@@ -342,12 +343,14 @@ class MediaProjectionRecorder(
                                 if (muxerStarted && videoTrackIndex != -1) {
                                     encodedData.position(bufferInfo.offset)
                                     encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                                    if (firstVideoPtsUs < 0L) {
-                                        firstVideoPtsUs = bufferInfo.presentationTimeUs
+                                    if (videoBasePtsUs == Long.MIN_VALUE) {
+                                        val elapsedUs = ((System.nanoTime() - startTimeNs) / 1000L)
+                                            .coerceAtLeast(0L)
+                                        videoBasePtsUs = bufferInfo.presentationTimeUs - elapsedUs
                                     }
                                     val pts = CaptureMath.rebaseMonotonicPtsUs(
                                         rawPtsUs = bufferInfo.presentationTimeUs,
-                                        basePtsUs = firstVideoPtsUs,
+                                        basePtsUs = videoBasePtsUs,
                                         lastPtsUs = lastVideoPtsUs
                                     )
                                     lastVideoPtsUs = pts
@@ -395,7 +398,7 @@ class MediaProjectionRecorder(
                 inputBuf.clear()
                 val toWrite = minOf(bytesRead, inputBuf.remaining())
                 inputBuf.put(readBuf, 0, toWrite)
-                val ptsUs = (System.nanoTime() - startTimeNs) / 1000L
+                val ptsUs = ((System.nanoTime() - startTimeNs) / 1000L).coerceAtLeast(0L)
                 runSafely {
                     codec.queueInputBuffer(inIndex, 0, toWrite, ptsUs, 0)
                 }
@@ -406,7 +409,7 @@ class MediaProjectionRecorder(
         runSafely {
             val eosIndex = codec.dequeueInputBuffer(15_000L)
             if (eosIndex >= 0) {
-                val ptsUs = (System.nanoTime() - startTimeNs) / 1000L
+                val ptsUs = ((System.nanoTime() - startTimeNs) / 1000L).coerceAtLeast(0L)
                 codec.queueInputBuffer(
                     eosIndex,
                     0,
@@ -456,12 +459,9 @@ class MediaProjectionRecorder(
                                 if (muxerStarted && audioTrackIndex != -1) {
                                     encodedData.position(bufferInfo.offset)
                                     encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                                    if (firstAudioPtsUs < 0L) {
-                                        firstAudioPtsUs = bufferInfo.presentationTimeUs
-                                    }
                                     val pts = CaptureMath.rebaseMonotonicPtsUs(
                                         rawPtsUs = bufferInfo.presentationTimeUs,
-                                        basePtsUs = firstAudioPtsUs,
+                                        basePtsUs = 0L,
                                         lastPtsUs = lastAudioPtsUs
                                     )
                                     lastAudioPtsUs = pts
@@ -548,6 +548,8 @@ class MediaProjectionRecorder(
 
         runSafely { mediaProjection.unregisterCallback(projectionCallback) }
         runSafely { mediaProjection.stop() }
+        runSafely { callbackThread?.quitSafely() }
+        callbackThread = null
 
         val target = pendingTarget
         pendingTarget = null
@@ -569,105 +571,6 @@ class MediaProjectionRecorder(
         fun readDisplaySpec(context: Context): Triple<Int, Int, Int> {
             val spec = DisplayCompat.getDisplaySpec(context)
             return Triple(spec.width, spec.height, spec.densityDpi)
-        }
-
-        /**
-         * MediaProjection + ImageReader single-frame capture utility (kept safe with timeout & bounds checks).
-         */
-        fun captureSingleFrameScreenshot(
-            context: Context,
-            mediaProjection: MediaProjection,
-            onDone: (success: Boolean, message: String) -> Unit
-        ) {
-            val (width, height, density) = readDisplaySpec(context)
-            val handlerThread = HandlerThread("GhostFallbackShot").apply { start() }
-            val handler = Handler(handlerThread.looper)
-            val captured = AtomicBoolean(false)
-
-            val imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-            var vDisplay: VirtualDisplay? = null
-
-            val cleanup = {
-                runSafely { vDisplay?.release() }
-                runSafely { imageReader.close() }
-                runSafely { mediaProjection.stop() }
-                runSafely { handlerThread.quitSafely() }
-            }
-
-            val callback = object : MediaProjection.Callback() {
-                override fun onStop() {
-                    if (captured.compareAndSet(false, true)) {
-                        cleanup()
-                        onDone(false, "Screenshot interrupted by system.")
-                    }
-                }
-            }
-
-            // Safety timeout in case GPU never delivers a frame on a static screen
-            handler.postDelayed({
-                if (captured.compareAndSet(false, true)) {
-                    runSafely { mediaProjection.unregisterCallback(callback) }
-                    cleanup()
-                    onDone(false, "Screenshot timed out waiting for screen frame.")
-                }
-            }, 5000L)
-
-            // Mandatory on Android 14+ before createVirtualDisplay()
-            mediaProjection.registerCallback(callback, handler)
-
-            imageReader.setOnImageAvailableListener({ reader ->
-                if (!captured.compareAndSet(false, true)) return@setOnImageAvailableListener
-                val image = runCatching { reader.acquireLatestImage() }.getOrNull()
-                if (image == null) {
-                    runSafely { mediaProjection.unregisterCallback(callback) }
-                    cleanup()
-                    onDone(false, "No frame available.")
-                    return@setOnImageAvailableListener
-                }
-                var rawBitmap: Bitmap? = null
-                var croppedBitmap: Bitmap? = null
-                try {
-                    val imgW = image.width.coerceAtLeast(1)
-                    val imgH = image.height.coerceAtLeast(1)
-                    val plane = image.planes[0]
-                    val buffer: ByteBuffer = plane.buffer
-                    val pixelStride = plane.pixelStride.coerceAtLeast(1)
-                    val rowStride = plane.rowStride
-                    val rowPadding = (rowStride - pixelStride * imgW).coerceAtLeast(0)
-                    rawBitmap = Bitmap.createBitmap(
-                        imgW + rowPadding / pixelStride,
-                        imgH,
-                        Bitmap.Config.ARGB_8888
-                    )
-                    rawBitmap.copyPixelsFromBuffer(buffer)
-                    croppedBitmap = Bitmap.createBitmap(rawBitmap, 0, 0, imgW, imgH)
-                    val uri = MediaRepository.saveScreenshotBitmap(context, croppedBitmap)
-                    if (uri != null) {
-                        onDone(true, "Screenshot saved to Pictures/Screenshots")
-                    } else {
-                        onDone(false, "Could not write screenshot to Gallery.")
-                    }
-                } catch (e: Exception) {
-                    onDone(false, "Screenshot failed: ${e.message ?: "unknown"}")
-                } finally {
-                    croppedBitmap?.recycle()
-                    rawBitmap?.recycle()
-                    image.close()
-                    runSafely { mediaProjection.unregisterCallback(callback) }
-                    cleanup()
-                }
-            }, handler)
-
-            vDisplay = mediaProjection.createVirtualDisplay(
-                "GhostSingleShot",
-                width,
-                height,
-                density,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                imageReader.surface,
-                null,
-                handler
-            )
         }
     }
 }

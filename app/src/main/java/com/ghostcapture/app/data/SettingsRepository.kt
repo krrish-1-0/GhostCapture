@@ -18,6 +18,12 @@ private val Context.ghostDataStore: DataStore<Preferences> by preferencesDataSto
 
 enum class EdgeSide { LEFT, RIGHT }
 
+enum class ThemeMode(val label: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark")
+}
+
 enum class RecordingResolution(val label: String, val maxShortSide: Int?) {
     P720("720p HD", 720),
     P1080("1080p FHD", 1080),
@@ -38,7 +44,8 @@ data class GhostSettings(
     val captureInternalAudio: Boolean = true,
     val shakeToStop: Boolean = true,
     val shakeThresholdG: Float = 2.7f,
-    val accessibilityDisclosureAccepted: Boolean = false
+    val accessibilityDisclosureAccepted: Boolean = false,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM
 )
 
 class SettingsRepository(private val context: Context) {
@@ -58,6 +65,7 @@ class SettingsRepository(private val context: Context) {
         val SHAKE_TO_STOP = booleanPreferencesKey("shake_to_stop")
         val SHAKE_THRESHOLD_G = floatPreferencesKey("shake_threshold_g")
         val ACCESSIBILITY_DISCLOSURE_ACCEPTED = booleanPreferencesKey("a11y_disclosure_accepted")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
     val settingsFlow: Flow<GhostSettings> = context.ghostDataStore.data.map { prefs ->
@@ -78,7 +86,9 @@ class SettingsRepository(private val context: Context) {
             captureInternalAudio = prefs[Keys.CAPTURE_INTERNAL_AUDIO] ?: true,
             shakeToStop = prefs[Keys.SHAKE_TO_STOP] ?: true,
             shakeThresholdG = (prefs[Keys.SHAKE_THRESHOLD_G] ?: 2.7f).coerceIn(1.8f, 4.5f),
-            accessibilityDisclosureAccepted = prefs[Keys.ACCESSIBILITY_DISCLOSURE_ACCEPTED] ?: false
+            accessibilityDisclosureAccepted = prefs[Keys.ACCESSIBILITY_DISCLOSURE_ACCEPTED] ?: false,
+            themeMode = prefs[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
+                ?: ThemeMode.SYSTEM
         )
     }
 
@@ -139,5 +149,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAccessibilityDisclosureAccepted(accepted: Boolean) {
         context.ghostDataStore.edit { it[Keys.ACCESSIBILITY_DISCLOSURE_ACCEPTED] = accepted }
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.ghostDataStore.edit { it[Keys.THEME_MODE] = mode.name }
     }
 }

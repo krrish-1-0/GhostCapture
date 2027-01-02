@@ -30,12 +30,14 @@ class GhostTileService : TileService() {
             return
         }
 
-        if (CaptureRuntimeState.state.value.isOverlayActive) {
+        val wasActive = CaptureRuntimeState.state.value.isOverlayActive
+        if (wasActive) {
             OverlayService.stop(applicationContext)
         } else {
             OverlayService.start(applicationContext)
         }
-        syncTileState()
+        // Optimistically update tile to target state so it does not flash stale state before service starts/stops
+        syncTileState(activeOverride = !wasActive)
     }
 
     @SuppressLint("StartActivityAndCollapseDeprecated")
@@ -55,9 +57,9 @@ class GhostTileService : TileService() {
         }
     }
 
-    private fun syncTileState() {
+    private fun syncTileState(activeOverride: Boolean? = null) {
         val tile = qsTile ?: return
-        val active = CaptureRuntimeState.state.value.isOverlayActive
+        val active = activeOverride ?: CaptureRuntimeState.state.value.isOverlayActive
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "Ghost Trigger"
         tile.subtitle = if (active) "Always On" else "Off"

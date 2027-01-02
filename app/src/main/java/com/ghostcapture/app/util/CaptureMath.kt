@@ -69,7 +69,7 @@ object CaptureMath {
     }
 
     fun buildRecordingFileName(nowMillis: Long = System.currentTimeMillis()): String {
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMillis))
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(nowMillis))
         return "${MediaRepository.FILE_PREFIX}${stamp}.mp4"
     }
 
@@ -92,5 +92,11 @@ object CaptureMath {
         val mb = kb / 1024.0
         if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
         return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+    }
+
+    fun formatTimestamp(epochSeconds: Long, locale: Locale = Locale.US): String {
+        if (epochSeconds <= 0L) return ""
+        val formatter = SimpleDateFormat("MMM d, yyyy · HH:mm", locale)
+        return formatter.format(Date(epochSeconds * 1000L))
     }
 }

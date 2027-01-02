@@ -1,10 +1,14 @@
 package com.ghostcapture.app
 
 import com.ghostcapture.app.data.RecordingResolution
+import com.ghostcapture.app.update.AppUpdater
 import com.ghostcapture.app.util.CaptureMath
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 class CaptureMathTest {
 
@@ -40,6 +44,17 @@ class CaptureMathTest {
     }
 
     @Test
+    fun rebaseMonotonicPtsUs_preservesSharedRecordingStartOffsetForLateVideoFrames() {
+        val rawFirstVideoPts = 9_500_000_000L
+        val elapsedSinceRecordingStartUs = 300_000L // 300ms after audio started
+        val videoBase = rawFirstVideoPts - elapsedSinceRecordingStartUs
+        val pts1 = CaptureMath.rebaseMonotonicPtsUs(rawFirstVideoPts, videoBase, -1L)
+        val pts2 = CaptureMath.rebaseMonotonicPtsUs(rawFirstVideoPts + 33_333L, videoBase, pts1)
+        assertEquals(300_000L, pts1)
+        assertEquals(333_333L, pts2)
+    }
+
+    @Test
     fun rebaseMonotonicPtsUs_enforcesStrictMonotonicityOnDuplicateOrBackwardsPts() {
         val base = 1_000_000L
         // Duplicate timestamp must advance by 1us
@@ -59,10 +74,42 @@ class CaptureMathTest {
     }
 
     @Test
-    fun formatDuration_handlesMinutesAndHours() {
+    fun formatDuration_handlesMinutesHoursAndNegativeValues() {
+        assertEquals("00:00", CaptureMath.formatDuration(-5))
         assertEquals("00:00", CaptureMath.formatDuration(0))
         assertEquals("01:05", CaptureMath.formatDuration(65))
         assertEquals("1:01:01", CaptureMath.formatDuration(3661))
+    }
+
+    @Test
+    fun formatFileSize_handlesEmptyAndLargeFiles() {
+        assertEquals("0 B", CaptureMath.formatFileSize(0L))
+        assertTrue(CaptureMath.formatFileSize(2_500_000L).contains("MB"))
+    }
+
+    @Test
+    fun formatTimestamp_formatsValidEpochAndSkipsZero() {
+        assertEquals("", CaptureMath.formatTimestamp(0L))
+        val formatted = CaptureMath.formatTimestamp(1_700_000_000L)
+        assertTrue(formatted.contains("2023"))
+        assertTrue(formatted.contains("·"))
+    }
+
+    @Test
+    fun formatNetworkError_mapsOfflineAndTimeoutCleanly() {
+        assertEquals("No internet connection", AppUpdater.formatNetworkError(UnknownHostException("github.com")))
+        assertEquals("Connection timed out", AppUpdater.formatNetworkError(SocketTimeoutException("Read timed out")))
+        assertEquals("Download failed with HTTP 503", AppUpdater.formatNetworkError(IllegalStateException("Download failed with HTTP 503")))
+        assertEquals("Network error", AppUpdater.formatNetworkError(RuntimeException()))
+    }
+
+    @Test
+    fun isAllowedHttpsUrl_enforcesStrictHttpsOnly() {
+        assertTrue(AppUpdater.isAllowedHttpsUrl("https://github.com/krrish-1-0/GhostCapture/releases/download/v1.1.3/app.apk"))
+        assertFalse(AppUpdater.isAllowedHttpsUrl("http://github.com/krrish-1-0/GhostCapture/releases/download/v1.1.3/app.apk"))
+        assertFalse(AppUpdater.isAllowedHttpsUrl("file:///sdcard/app.apk"))
+        assertFalse(AppUpdater.isAllowedHttpsUrl(""))
+        assertFalse(AppUpdater.isAllowedHttpsUrl("not-a-url"))
     }
 
     @Test
